@@ -57,6 +57,9 @@ let printers = [];
 let overlayScale = 1.0;
 let isDraggingZoom = false;
 let isFastBig = false;
+let currentZone = 'top-left';
+let lockedDragZone = null;
+let pendingZone = null;
 let draggedPrinterId = null;
 let pendingDeletePrinterId = null;
 let appSettings = { language: 'en', fastBigZoom: 160, controlsOpacity: 80, refreshIntervalMs: 2000 };
@@ -78,47 +81,65 @@ const nextFrame = () =>
 
 let resizeRafId = null;
 let pendingResize = null;
-let lastSentSize = { w: 0, h: 0 };
+let lastSentSize = { w: 0, h: 0, growOnly: false };
 
-function sendOverlayResize(w, h) {
+function sendOverlayResize(w, h, growOnly = false) {
   const cw = Math.ceil(w);
   const ch = Math.ceil(h);
   if (cw <= 0 || ch <= 0) return;
-  if (lastSentSize.w === cw && lastSentSize.h === ch) return;
-  pendingResize = { w: cw, h: ch };
+  if (lastSentSize.w === cw && lastSentSize.h === ch && lastSentSize.growOnly === growOnly) return;
+  pendingResize = { w: cw, h: ch, growOnly };
   if (resizeRafId !== null) return;
   resizeRafId = requestAnimationFrame(() => {
     resizeRafId = null;
     if (!pendingResize) return;
-    const { w: nw, h: nh } = pendingResize;
+    const { w: nw, h: nh, growOnly: ng } = pendingResize;
     pendingResize = null;
-    if (lastSentSize.w === nw && lastSentSize.h === nh) return;
-    lastSentSize = { w: nw, h: nh };
-    window.api.resizeOverlay(nw, nh);
+    if (lastSentSize.w === nw && lastSentSize.h === nh && lastSentSize.growOnly === ng) return;
+    lastSentSize = { w: nw, h: nh, growOnly: ng };
+    window.api.resizeOverlay(nw, nh, lockedDragZone, ng);
   });
 }
 
 function syncOverlayWindowSize(allowShrink = true) {
   if (!isOverlay || isFastBig) return;
-  const effectiveScale = overlayScale * OVERLAY_BASE_SCALE;
-  const pad = Math.round(8 * effectiveScale);
+  const pad = 2;
   const gap = 6;
   const rect = printerGrid.getBoundingClientRect();
   const controlsW = overlayControls.scrollWidth || 0;
   const controlsH = overlayControls.offsetHeight || 0;
   if (rect.width > 0 && rect.height > 0) {
-    const neededW = Math.ceil(Math.max(rect.width, controlsW) + pad * 2);
-    const neededH = Math.ceil(controlsH + gap + rect.height + pad * 2);
     if (!allowShrink) {
-      if (neededW > window.innerWidth || neededH > window.innerHeight) {
-        sendOverlayResize(
-          Math.max(window.innerWidth, neededW),
-          Math.max(window.innerHeight, neededH)
-        );
-      }
+      const neededW = Math.ceil(Math.max(rect.width, controlsW) + 24);
+      const neededH = Math.ceil(controlsH + gap + rect.height + 24);
+      sendOverlayResize(neededW, neededH, true);
       return;
     }
-    sendOverlayResize(neededW, neededH);
+    const neededW = Math.ceil(Math.max(rect.width, controlsW) + pad * 2);
+    const neededH = Math.ceil(controlsH + gap + rect.height + pad * 2);
+    sendOverlayResize(neededW, neededH, false);
+  }
+}
+
+function getTransformOriginForZone(zone) {
+  if (isDraggingZoom && zone.startsWith('bottom')) {
+    return zone === 'bottom-right' ? 'bottom right' : 'bottom left';
+  }
+  if (zone === 'top-left' || zone === 'bottom-left') return 'top left';
+  if (zone === 'top-right' || zone === 'bottom-right') return 'top right';
+  return 'top center';
+}
+
+function applyZoneClasses(zone) {
+  currentZone = zone || 'top-left';
+  if (!isOverlay) return;
+  appMain.classList.remove('align-left', 'align-right', 'align-center', 'anchor-bottom', 'anchor-top');
+  if (currentZone.endsWith('left')) appMain.classList.add('align-left');
+  else if (currentZone.endsWith('right')) appMain.classList.add('align-right');
+  else appMain.classList.add('align-center');
+  appMain.classList.add(currentZone.startsWith('bottom') ? 'anchor-bottom' : 'anchor-top');
+  if (!isFastBig) {
+    printerGrid.style.transformOrigin = getTransformOriginForZone(currentZone);
   }
 }
 
@@ -144,9 +165,8 @@ function applyOverlayScale(scale, allowShrink = true) {
   overlayScale = scale;
   if (!isOverlay) return;
   const effectiveScale = scale * OVERLAY_BASE_SCALE;
-  appMain.style.padding = `${Math.round(8 * effectiveScale)}px`;
   printerGrid.style.transform = `scale(${effectiveScale})`;
-  printerGrid.style.transformOrigin = 'top center';
+  printerGrid.style.transformOrigin = getTransformOriginForZone(currentZone);
   const pct = Math.round(scale * 100);
   zoomSlider.value = String(pct);
   zoomValue.textContent = `${pct}%`;
@@ -670,22 +690,62 @@ importProfileBtn.addEventListener('click', async () => {
 overlayBtn.addEventListener('click', () => window.api.enterOverlay());
 exitOverlayBtn.addEventListener('click', () => window.api.enterNormal());
 
+const commitSliderZoom = async () => {
+  if (!isDraggingZoom) return;
+  isDraggingZoom = false;
+  lockedDragZone = null;
+  window.removeEventListener('pointerup', commitSliderZoom);
+  window.removeEventListener('pointercancel', commitSliderZoom);
+  window.removeEventListener('blur', commitSliderZoom);
+  appMain.classList.remove('is-dragging-zoom', 'is-dragging-zoom-bottom');
+  overlayControls.style.position = '';
+  overlayControls.style.bottom = '';
+  overlayControls.style.left = '';
+  overlayControls.style.right = '';
+  overlayControls.style.width = '';
+  overlayControls.style.zIndex = '';
+  const updated = await window.api.setOverlayScale(Number(zoomSlider.value) / 100);
+  updateControlsCompactState(Math.round(updated * 100));
+  applyOverlayScale(updated, true);
+  if (pendingZone) {
+    const nextZone = pendingZone;
+    pendingZone = null;
+    applyZoneClasses(nextZone);
+  }
+};
+
 zoomSlider.addEventListener('pointerdown', () => {
+  if (!isOverlay || isDraggingZoom) return;
   isDraggingZoom = true;
+  lockedDragZone = currentZone;
+  if (lockedDragZone === 'bottom-left' || lockedDragZone === 'bottom-right') {
+    const barRect = overlayControls.getBoundingClientRect();
+    const distFromBottom = Math.max(0, Math.round(window.innerHeight - barRect.bottom));
+    const barWidth = Math.round(barRect.width);
+    appMain.classList.add('is-dragging-zoom-bottom');
+    overlayControls.style.position = 'fixed';
+    overlayControls.style.bottom = `${distFromBottom}px`;
+    overlayControls.style.width = `${barWidth}px`;
+    overlayControls.style.zIndex = '9999';
+    if (lockedDragZone === 'bottom-left') {
+      overlayControls.style.left = `${Math.round(barRect.left)}px`;
+      overlayControls.style.right = 'auto';
+    } else {
+      overlayControls.style.right = `${Math.max(0, Math.round(window.innerWidth - barRect.right))}px`;
+      overlayControls.style.left = 'auto';
+    }
+  }
+  appMain.classList.add('is-dragging-zoom');
+  printerGrid.style.transformOrigin = getTransformOriginForZone(currentZone);
+  window.addEventListener('pointerup', commitSliderZoom, { once: true });
+  window.addEventListener('pointercancel', commitSliderZoom, { once: true });
+  window.addEventListener('blur', commitSliderZoom, { once: true });
 });
 
 zoomSlider.addEventListener('input', () => {
   const nextScale = Number(zoomSlider.value) / 100;
   applyOverlayScale(nextScale, false);
 });
-
-const commitSliderZoom = async () => {
-  if (!isDraggingZoom) return;
-  isDraggingZoom = false;
-  const updated = await window.api.setOverlayScale(Number(zoomSlider.value) / 100);
-  updateControlsCompactState(Math.round(updated * 100));
-  applyOverlayScale(updated, true);
-};
 
 zoomSlider.addEventListener('pointerup', commitSliderZoom);
 zoomSlider.addEventListener('change', commitSliderZoom);
@@ -832,10 +892,22 @@ window.api.onSettingsUpdated((updated) => {
   applySettingsToUI(updated);
 });
 
+window.api.onOverlayZoneChanged((zone) => {
+  if (isDraggingZoom) {
+    pendingZone = zone;
+    return;
+  }
+  applyZoneClasses(zone);
+});
+
 (async function init() {
   const settings = await window.api.getSettings();
   if (isOverlay) {
-    const scale = await window.api.getOverlayScale();
+    const [scale, zone] = await Promise.all([
+      window.api.getOverlayScale(),
+      window.api.getOverlayZone(),
+    ]);
+    applyZoneClasses(zone);
     updateControlsCompactState(Math.round(scale * 100));
     applyOverlayScale(scale);
     const ro = new ResizeObserver(() => syncOverlayWindowSize(!isDraggingZoom));

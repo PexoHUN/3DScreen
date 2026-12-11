@@ -137,7 +137,60 @@ body.overlay-mode .main-container {
   gap: 6px;
   width: 100%;
   height: 100%;
-  padding: 8px;
+  padding: 2px;
+}
+
+body.overlay-mode .main-container.align-left {
+  align-items: flex-start;
+}
+
+body.overlay-mode .main-container.align-right {
+  align-items: flex-end;
+}
+
+body.overlay-mode .main-container.align-center {
+  align-items: center;
+}
+
+body.overlay-mode .main-container.align-left .overlay-controls {
+  margin-left: 0;
+  margin-right: auto;
+}
+
+body.overlay-mode .main-container.align-right .overlay-controls {
+  margin-left: auto;
+  margin-right: 0;
+}
+
+body.overlay-mode .main-container.align-center .overlay-controls {
+  margin-left: auto;
+  margin-right: auto;
+}
+
+body.overlay-mode .main-container.is-dragging-zoom.anchor-bottom {
+  justify-content: flex-end;
+}
+
+body.overlay-mode .main-container.is-dragging-zoom.anchor-top {
+  justify-content: flex-start;
+}
+
+body.overlay-mode .main-container.is-dragging-zoom.align-center {
+  justify-content: center;
+}
+
+body.overlay-mode .main-container.is-dragging-zoom-bottom {
+  min-height: 100vh;
+  justify-content: flex-end;
+}
+
+body.overlay-mode .main-container.is-dragging-zoom .overlay-controls {
+  opacity: 1 !important;
+}
+
+body.overlay-mode .main-container.is-dragging-zoom .printer-grid {
+  opacity: 0.5;
+  transition: opacity 0.12s ease;
 }
 
 .printer-grid {
@@ -392,7 +445,8 @@ body.overlay-mode .telemetry-box {
   justify-content: center;
   align-items: center;
   gap: 6px;
-  width: max-content;
+  width: fit-content;
+  flex-shrink: 0;
   margin: 0 auto;
   -webkit-app-region: no-drag;
   opacity: 0;

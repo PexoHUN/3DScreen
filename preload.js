@@ -14,8 +14,10 @@ contextBridge.exposeInMainWorld('api', {
   enterOverlay: () => ipcRenderer.invoke('mode:overlay'),
   enterNormal: () => ipcRenderer.invoke('mode:normal'),
   getOverlayScale: () => ipcRenderer.invoke('overlay:get-scale'),
+  getOverlayZone: () => ipcRenderer.invoke('overlay:get-zone'),
   setOverlayScale: (scale) => ipcRenderer.invoke('overlay:set-scale', scale),
-  resizeOverlay: (width, height) => ipcRenderer.invoke('overlay:resize', { width, height }),
+  resizeOverlay: (width, height, lockedZone, growOnly) =>
+    ipcRenderer.invoke('overlay:resize', { width, height, lockedZone, growOnly }),
   fastBigStart: () => ipcRenderer.invoke('overlay:fast-big-start'),
   fastBigEnd: (prevBounds) => ipcRenderer.invoke('overlay:fast-big-end', prevBounds),
   exportProfile: (printers) => ipcRenderer.invoke('profiles:export', printers),
@@ -28,4 +30,5 @@ contextBridge.exposeInMainWorld('api', {
   onPrinterStatus: (cb) => subscribe('printer:status', cb),
   onPrintersUpdated: (cb) => subscribe('printers:updated', cb),
   onSettingsUpdated: (cb) => subscribe('settings:updated', cb),
+  onOverlayZoneChanged: (cb) => subscribe('overlay:zone-changed', cb),
 });

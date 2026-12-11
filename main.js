@@ -10,6 +10,7 @@ let mainWindow = null;
 let overlayWindow = null;
 let previewWindow = null;
 let isQuitting = false;
+let isOverlayFastBig = false;
 let printers = [];
 let overlayScale = 1.0;
 const DEFAULT_SETTINGS = {
@@ -154,13 +155,24 @@ function createOverlayWindow() {
     return;
   }
 
-  const savedPos = loadJson('overlay-bounds.json', {});
+  const savedPos = loadJson('overlay-bounds.json', {}) || {};
+  const hasSavedPos = Number.isFinite(savedPos.x) && Number.isFinite(savedPos.y);
+  const fallbackArea = screen.getPrimaryDisplay().workArea;
+  const baseBounds = hasSavedPos
+    ? { x: savedPos.x, y: savedPos.y, width, height }
+    : {
+        x: Math.round(fallbackArea.x + (fallbackArea.width - width) / 2),
+        y: fallbackArea.y + 24,
+        width,
+        height,
+      };
+  const initBounds = clampBoundsToWorkArea(baseBounds, getActiveWorkArea(baseBounds));
 
   overlayWindow = new BrowserWindow({
-    width,
-    height,
-    x: typeof savedPos.x === 'number' ? savedPos.x : undefined,
-    y: typeof savedPos.y === 'number' ? savedPos.y : undefined,
+    width: initBounds.width,
+    height: initBounds.height,
+    x: initBounds.x,
+    y: initBounds.y,
     icon: ICON_PATH,
     frame: false,
     transparent: true,
@@ -187,18 +199,45 @@ function createOverlayWindow() {
   overlayWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'), {
     query: { mode: 'overlay' },
   });
+  overlayWindow.show();
+  overlayWindow.moveTop();
 
+  let moveClampTimer = null;
   const persistPosition = () => {
-    if (overlayWindow && !overlayWindow.isDestroyed()) {
+    if (overlayWindow && !overlayWindow.isDestroyed() && !isOverlayFastBig) {
       const [x, y] = overlayWindow.getPosition();
       saveJson('overlay-bounds.json', { x, y, scale: overlayScale });
     }
   };
 
-  overlayWindow.on('moved', persistPosition);
-  overlayWindow.webContents.on('did-finish-load', () => syncCachedStatusesTo(overlayWindow));
-  overlayWindow.on('close', persistPosition);
+  const clampAfterMove = () => {
+    if (!overlayWindow || overlayWindow.isDestroyed() || isOverlayFastBig) return;
+    const cur = overlayWindow.getBounds();
+    const clamped = clampBoundsToWorkArea(cur, getActiveWorkArea(cur));
+    safeSetBounds(overlayWindow, clamped);
+    persistPosition();
+    emitOverlayZone();
+  };
+
+  overlayWindow.on('move', () => {
+    clearTimeout(moveClampTimer);
+    moveClampTimer = setTimeout(clampAfterMove, 120);
+  });
+  overlayWindow.on('moved', () => {
+    clearTimeout(moveClampTimer);
+    clampAfterMove();
+  });
+  overlayWindow.webContents.on('did-finish-load', () => {
+    syncCachedStatusesTo(overlayWindow);
+    emitOverlayZone();
+  });
+  overlayWindow.on('close', () => {
+    clearTimeout(moveClampTimer);
+    persistPosition();
+  });
   overlayWindow.on('closed', () => {
+    clearTimeout(moveClampTimer);
+    isOverlayFastBig = false;
     overlayWindow = null;
     if (!isQuitting && mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
       mainWindow.show();
@@ -216,15 +255,96 @@ function setupCorsHeaders() {
   });
 }
 
+function getActiveWorkArea(bounds) {
+  if (
+    !bounds ||
+    !Number.isFinite(bounds.x) ||
+    !Number.isFinite(bounds.y) ||
+    !Number.isFinite(bounds.width) ||
+    !Number.isFinite(bounds.height)
+  ) {
+    return screen.getPrimaryDisplay().workArea;
+  }
+  const cx = Math.round(bounds.x + bounds.width / 2);
+  const cy = Math.round(bounds.y + bounds.height / 2);
+  return screen.getDisplayNearestPoint({ x: cx, y: cy }).workArea;
+}
+
+function clampBoundsToWorkArea(bounds, workArea) {
+  const area = workArea || screen.getPrimaryDisplay().workArea;
+  const rawW = Number.isFinite(bounds?.width) ? bounds.width : 280;
+  const rawH = Number.isFinite(bounds?.height) ? bounds.height : 250;
+  const width = Math.max(100, Math.round(Math.min(rawW, area.width)));
+  const height = Math.max(80, Math.round(Math.min(rawH, area.height)));
+  const rawX = Number.isFinite(bounds?.x) ? bounds.x : area.x;
+  const rawY = Number.isFinite(bounds?.y) ? bounds.y : area.y;
+  const x = Math.round(Math.max(area.x, Math.min(rawX, area.x + area.width - width)));
+  const y = Math.round(Math.max(area.y, Math.min(rawY, area.y + area.height - height)));
+  return { x, y, width, height };
+}
+
+function getZoomZone(bounds, workArea) {
+  if (!bounds || !workArea || workArea.width <= 0 || workArea.height <= 0) {
+    return 'top-left';
+  }
+  const rx = (bounds.x + bounds.width / 2 - workArea.x) / workArea.width;
+  const ry = (bounds.y + bounds.height / 2 - workArea.y) / workArea.height;
+  if (rx >= 0.3 && rx <= 0.7 && ry >= 0.3 && ry <= 0.7) {
+    return 'center';
+  }
+  const h = rx < 0.5 ? 'left' : 'right';
+  const v = ry < 0.5 ? 'top' : 'bottom';
+  return `${v}-${h}`;
+}
+
+function computeZonedBounds(oldBounds, newWidth, newHeight, lockedZone = null) {
+  const workArea = getActiveWorkArea(oldBounds);
+  const zone = lockedZone || getZoomZone(oldBounds, workArea);
+  let newX = oldBounds.x;
+  let newY = oldBounds.y;
+
+  if (zone === 'top-right') {
+    newX = oldBounds.x + oldBounds.width - newWidth;
+  } else if (zone === 'bottom-left') {
+    newY = oldBounds.y + oldBounds.height - newHeight;
+  } else if (zone === 'bottom-right') {
+    newX = oldBounds.x + oldBounds.width - newWidth;
+    newY = oldBounds.y + oldBounds.height - newHeight;
+  } else if (zone === 'center') {
+    newX = oldBounds.x + (oldBounds.width - newWidth) / 2;
+    newY = oldBounds.y + (oldBounds.height - newHeight) / 2;
+  }
+
+  return clampBoundsToWorkArea(
+    { x: newX, y: newY, width: newWidth, height: newHeight },
+    workArea
+  );
+}
+
+function emitOverlayZone() {
+  if (!overlayWindow || overlayWindow.isDestroyed() || isOverlayFastBig) return;
+  const bounds = overlayWindow.getBounds();
+  const zone = getZoomZone(bounds, getActiveWorkArea(bounds));
+  overlayWindow.webContents.send('overlay:zone-changed', zone);
+}
+
 function safeSetBounds(win, next) {
   if (!win || win.isDestroyed() || !next) return;
+  if (
+    !Number.isFinite(next.x) ||
+    !Number.isFinite(next.y) ||
+    !Number.isFinite(next.width) ||
+    !Number.isFinite(next.height)
+  ) {
+    return;
+  }
   const b = {
     x: Math.round(next.x),
     y: Math.round(next.y),
     width: Math.round(next.width),
     height: Math.round(next.height),
   };
-  if (b.width <= 0 || b.height <= 0) return;
+  if (b.width < 100 || b.height < 80) return;
   const cur = win.getBounds();
   if (cur.x === b.x && cur.y === b.y && cur.width === b.width && cur.height === b.height) {
     return;
@@ -309,11 +429,28 @@ function setupIpc() {
   ipcMain.handle('mode:overlay', () => {
     const pinnedPrinters = printers.filter((p) => p.pinned);
     if (pinnedPrinters.length === 0) return false;
-    createOverlayWindow();
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.hide();
+    try {
+      createOverlayWindow();
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.hide();
+      }
+      if (overlayWindow && !overlayWindow.isDestroyed()) {
+        if (process.platform === 'darwin') {
+          overlayWindow.setAlwaysOnTop(true, 'floating');
+        } else {
+          overlayWindow.setAlwaysOnTop(true, 'screen-saver');
+        }
+        overlayWindow.show();
+        overlayWindow.moveTop();
+      }
+      return true;
+    } catch (err) {
+      console.error('[mode:overlay]', err);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.show();
+      }
+      return false;
     }
-    return true;
   });
 
   ipcMain.handle('mode:normal', () => {
@@ -329,39 +466,63 @@ function setupIpc() {
 
   ipcMain.handle('overlay:get-scale', () => overlayScale);
 
+  ipcMain.handle('overlay:get-zone', () => {
+    if (!overlayWindow || overlayWindow.isDestroyed()) return 'top-left';
+    const bounds = overlayWindow.getBounds();
+    return getZoomZone(bounds, getActiveWorkArea(bounds));
+  });
+
   ipcMain.handle('overlay:set-scale', (_event, scale) => {
     overlayScale = clampScale(scale);
     const saved = loadJson('overlay-bounds.json', {});
     saveJson('overlay-bounds.json', { ...saved, scale: overlayScale });
     if (overlayWindow && !overlayWindow.isDestroyed()) {
       const { width, height } = getOverlayDimensions();
-      const oldBounds = overlayWindow.getBounds();
-      const x = Math.round(oldBounds.x + (oldBounds.width - width) / 2);
-      safeSetBounds(overlayWindow, { x, y: oldBounds.y, width, height });
+      const zoned = computeZonedBounds(overlayWindow.getBounds(), width, height);
+      safeSetBounds(overlayWindow, zoned);
+      emitOverlayZone();
     }
     return overlayScale;
   });
 
-  ipcMain.handle('overlay:resize', (_event, { width, height }) => {
+  ipcMain.handle('overlay:resize', (_event, { width, height, lockedZone, growOnly }) => {
     if (overlayWindow && !overlayWindow.isDestroyed() && width > 0 && height > 0) {
-      const w = Math.ceil(width);
-      const h = Math.ceil(height);
       const oldBounds = overlayWindow.getBounds();
-      const x = Math.round(oldBounds.x + (oldBounds.width - w) / 2);
-      safeSetBounds(overlayWindow, { x, y: oldBounds.y, width: w, height: h });
+      const targetWidth = growOnly
+        ? Math.max(oldBounds.width, Math.round(width))
+        : Math.ceil(width);
+      const targetHeight = growOnly
+        ? Math.max(oldBounds.height, Math.round(height))
+        : Math.ceil(height);
+      if (growOnly && targetWidth === oldBounds.width && targetHeight === oldBounds.height) {
+        return;
+      }
+      const zoned = computeZonedBounds(
+        oldBounds,
+        targetWidth,
+        targetHeight,
+        lockedZone || null
+      );
+      safeSetBounds(overlayWindow, zoned);
+      emitOverlayZone();
     }
   });
 
   ipcMain.handle('overlay:fast-big-start', () => {
     if (!overlayWindow || overlayWindow.isDestroyed()) return null;
+    isOverlayFastBig = true;
     const prevBounds = overlayWindow.getBounds();
-    const workArea = screen.getDisplayMatching(prevBounds).workArea;
+    const workArea = getActiveWorkArea(prevBounds);
     safeSetBounds(overlayWindow, workArea);
     return { prevBounds, workArea };
   });
 
   ipcMain.handle('overlay:fast-big-end', (_event, prevBounds) => {
-    safeSetBounds(overlayWindow, prevBounds);
+    isOverlayFastBig = false;
+    if (prevBounds && overlayWindow && !overlayWindow.isDestroyed()) {
+      const clamped = clampBoundsToWorkArea(prevBounds, getActiveWorkArea(prevBounds));
+      safeSetBounds(overlayWindow, clamped);
+    }
   });
 
   ipcMain.handle('profiles:export', async (_event, list) => {
