@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="hu">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>3DScreen</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="../node_modules/mpegts.js/dist/mpegts.js"></script>
+</head>
+<body>
+  <header id="topbar" class="topbar">
+    <div class="brand">
+      <span class="brand-logo"><img src="../assets/icon.svg" alt="3DScreen"></span>
+      <span>3DScreen</span>
+    </div>
+    <div class="topbar-actions">
+      <button id="add-btn" class="btn btn-secondary" type="button">
+        <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3z"/><path d="M12 12l8-4.5"/><path d="M12 12v9"/><path d="M12 12L4 7.5"/><path d="M19 4v4"/><path d="M17 6h4"/></svg>
+        <span data-i18n="addPrinter">Add Printer</span>
+      </button>
+      <button id="profiles-btn" class="btn btn-secondary" type="button">
+        <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+        <span data-i18n="profiles">Profiles</span>
+      </button>
+      <button id="settings-btn" class="btn btn-secondary" type="button">
+        <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        <span data-i18n="settings">Settings</span>
+      </button>
+      <button id="overlay-btn" class="btn btn-primary" type="button">
+        <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><rect x="12" y="11" width="9" height="7" rx="1.5" fill="currentColor" fill-opacity="0.2"/></svg>
+        <span data-i18n="overlayMode">Overlay Mode</span>
+      </button>
+    </div>
+  </header>
+
+  <main id="app-main" class="main-container">
+    <div id="overlay-controls" class="overlay-controls hidden">
+      <div class="zoom-pill">
+        <input id="zoom-slider" class="zoom-slider" type="range" min="50" max="150" step="5" value="100" data-i18n-title="zoomTooltip" title="Zoom">
+        <span id="zoom-value" class="zoom-value">100%</span>
+      </div>
+      <button id="fast-big-btn" class="overlay-ctrl-btn" type="button" data-i18n="fastBigBtn" title="Hold for 160%">🔍 Fast Big</button>
+      <button id="exit-overlay-btn" class="overlay-ctrl-btn" type="button" data-i18n="exitOverlay" data-i18n-title="exitOverlayTooltip" title="Back to Normal Mode">
+        ✕ Normal Mode
+      </button>
+    </div>
+    <div id="printer-grid" class="printer-grid"></div>
+    <div id="empty-state" class="empty-state hidden" data-i18n="emptyState">
+      No saved printers yet. Click "+ Add Printer" to get started.
+    </div>
+  </main>
+
+  <div id="modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <h2 id="modal-title" class="modal-title">Nyomtató hozzáadása</h2>
+      <form id="printer-form" class="modal-form">
+        <input type="hidden" id="field-id">
+
+        <label class="field">
+          <span data-i18n="typeLabel">Type</span>
+          <select id="field-type" required>
+            <option value="bambu" data-i18n="typeBambu">Bambu Lab A1 / A1 mini</option>
+            <option value="rinkhals" data-i18n="typeRinkhals">Anycubic Kobra S1 (Rinkhals)</option>
+            <option value="anycubic" data-i18n="typeAnycubic">Anycubic Kobra S1 (Stock FLV)</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span data-i18n="nameLabel">Name</span>
+          <input type="text" id="field-name" data-i18n-placeholder="namePlaceholder" placeholder="e.g. Bambu A1" required>
+          <small class="field-hint" data-hint="name"></small>
+        </label>
+
+        <label class="field">
+          <span data-i18n="ipLabel">IP Address</span>
+          <input type="text" id="field-ip" data-i18n-placeholder="ipPlaceholder" placeholder="e.g. 192.168.1.50" required>
+          <small class="field-hint" data-hint="ip"></small>
+        </label>
+
+        <div id="bambu-fields" class="type-fields">
+          <label class="field">
+            <span data-i18n="accessCodeLabel">Access Code</span>
+            <input type="text" id="field-access-code" data-i18n-placeholder="accessCodePlaceholder" placeholder="8-character LAN code">
+            <small class="field-hint" data-hint="accessCode"></small>
+          </label>
+          <label class="field">
+            <span data-i18n="serialLabel">Serial Number</span>
+            <input type="text" id="field-serial" data-i18n-placeholder="serialPlaceholder" placeholder="e.g. 03919A...">
+            <small class="field-hint" data-hint="serial"></small>
+          </label>
+        </div>
+
+        <div id="rinkhals-fields" class="type-fields hidden">
+          <label class="field">
+            <span data-i18n="portLabel">Port (optional)</span>
+            <input type="text" id="field-port" placeholder="7125">
+            <small class="field-hint" data-hint="port"></small>
+          </label>
+        </div>
+
+        <div id="anycubic-fields" class="type-fields hidden">
+          <label class="field">
+            <span data-i18n="streamUrlLabel">Camera / Stream URL (optional)</span>
+            <input type="text" id="field-stream-url" placeholder="http://IP:18088/flv">
+            <small class="field-hint" data-hint="streamUrl"></small>
+          </label>
+        </div>
+
+        <div class="modal-actions">
+          <button type="button" id="cancel-btn" class="btn btn-secondary" data-i18n="cancel">Cancel</button>
+          <button type="submit" class="btn btn-primary" data-i18n="save">Save</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="profiles-modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="profiles-modal-title">
+      <div class="modal-header">
+        <h2 id="profiles-modal-title" class="modal-title" data-i18n="profilesTitle">Profiles</h2>
+        <button type="button" id="profiles-close-btn" class="icon-btn" data-i18n-title="close" title="Close">✕</button>
+      </div>
+      <div class="profiles-actions">
+        <button type="button" id="export-profile-btn" class="btn btn-primary" data-i18n="exportProfile">Export Profile</button>
+        <button type="button" id="import-profile-btn" class="btn btn-secondary" data-i18n="importProfile">Import Profile</button>
+      </div>
+      <div id="profiles-status" class="profiles-status hidden"></div>
+    </div>
+  </div>
+
+  <div id="settings-modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
+      <div class="modal-header">
+        <h2 id="settings-modal-title" class="modal-title" data-i18n="settingsTitle">Settings</h2>
+        <button type="button" id="settings-close-btn" class="icon-btn" data-i18n-title="close" title="Close">✕</button>
+      </div>
+      <div class="modal-form">
+        <label class="field">
+          <span data-i18n="languageLabel">Language / Nyelv</span>
+          <select id="setting-language">
+            <option value="en">English</option>
+            <option value="hu">Magyar</option>
+          </select>
+        </label>
+
+        <label class="field">
+          <span data-i18n="fastBigSizeLabel">Fast Big Size</span>
+          <div class="setting-range-row">
+            <input type="range" id="setting-fast-big" min="110" max="220" step="5" value="160">
+            <span id="setting-fast-big-val" class="setting-val">160%</span>
+          </div>
+        </label>
+
+        <label class="field">
+          <span data-i18n="controlsOpacityLabel">Overlay Controls Opacity</span>
+          <div class="setting-range-row">
+            <input type="range" id="setting-opacity" min="40" max="100" step="5" value="80">
+            <span id="setting-opacity-val" class="setting-val">80%</span>
+          </div>
+        </label>
+
+        <label class="field">
+          <span data-i18n="refreshIntervalLabel">Refresh Interval</span>
+          <select id="setting-refresh">
+            <option value="1000">1s</option>
+            <option value="2000">2s</option>
+            <option value="5000">5s</option>
+          </select>
+        </label>
+      </div>
+    </div>
+  </div>
+
+  <div id="delete-modal-backdrop" class="modal-backdrop hidden">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="delete-modal-title">
+      <div class="modal-header">
+        <h2 id="delete-modal-title" class="modal-title" data-i18n="deleteConfirmTitle">Delete Printer</h2>
+        <button type="button" id="delete-close-btn" class="icon-btn" data-i18n-title="close" title="Close">✕</button>
+      </div>
+      <p id="delete-confirm-msg" class="delete-confirm-msg"></p>
+      <div class="modal-actions">
+        <button type="button" id="delete-cancel-btn" class="btn btn-secondary" data-i18n="cancel">Cancel</button>
+        <button type="button" id="delete-confirm-btn" class="btn btn-danger" data-i18n="deleteConfirmBtn">Delete</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="i18n.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
