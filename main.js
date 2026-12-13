@@ -11,6 +11,7 @@ let overlayWindow = null;
 let previewWindow = null;
 let isQuitting = false;
 let isOverlayFastBig = false;
+let fastBigPrevBounds = null;
 let printers = [];
 let overlayScale = 1.0;
 const DEFAULT_SETTINGS = {
@@ -23,6 +24,7 @@ let appSettings = { ...DEFAULT_SETTINGS };
 const drivers = new Map();
 const statusCache = new Map();
 const frameCache = new Map();
+let errorUiState = { testErrors: {}, dismissedErrors: {} };
 const ICON_PATH = path.join(__dirname, 'assets', 'icon.png');
 
 function getDataPath(filename) {
@@ -93,6 +95,7 @@ function syncCachedStatusesTo(win) {
   for (const [id, frame] of frameCache.entries()) {
     win.webContents.send('bambu:frame', { id, frame });
   }
+  win.webContents.send('error:ui-state', errorUiState);
 }
 
 const OVERLAY_BASE_SCALE = 0.8;
@@ -193,6 +196,7 @@ function createOverlayWindow() {
   if (process.platform === 'darwin') {
     overlayWindow.setAlwaysOnTop(true, 'floating');
     overlayWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+    overlayWindow.setHasShadow(false);
   } else {
     overlayWindow.setAlwaysOnTop(true, 'screen-saver');
   }
@@ -238,6 +242,7 @@ function createOverlayWindow() {
   overlayWindow.on('closed', () => {
     clearTimeout(moveClampTimer);
     isOverlayFastBig = false;
+    fastBigPrevBounds = null;
     overlayWindow = null;
     if (!isQuitting && mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
       mainWindow.show();
@@ -437,6 +442,8 @@ function setupIpc() {
       if (overlayWindow && !overlayWindow.isDestroyed()) {
         if (process.platform === 'darwin') {
           overlayWindow.setAlwaysOnTop(true, 'floating');
+          overlayWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+          overlayWindow.setHasShadow(false);
         } else {
           overlayWindow.setAlwaysOnTop(true, 'screen-saver');
         }
@@ -460,6 +467,11 @@ function setupIpc() {
       createMainWindow();
     }
     if (overlayWindow && !overlayWindow.isDestroyed()) {
+      if (process.platform === 'darwin') {
+        overlayWindow.setAlwaysOnTop(false);
+        overlayWindow.setVisibleOnAllWorkspaces(false);
+        overlayWindow.setHasShadow(true);
+      }
       overlayWindow.close();
     }
   });
@@ -486,7 +498,7 @@ function setupIpc() {
   });
 
   ipcMain.handle('overlay:resize', (_event, { width, height, lockedZone, growOnly }) => {
-    if (overlayWindow && !overlayWindow.isDestroyed() && width > 0 && height > 0) {
+    if (overlayWindow && !overlayWindow.isDestroyed() && !isOverlayFastBig && width > 0 && height > 0) {
       const oldBounds = overlayWindow.getBounds();
       const targetWidth = growOnly
         ? Math.max(oldBounds.width, Math.round(width))
@@ -512,16 +524,44 @@ function setupIpc() {
     if (!overlayWindow || overlayWindow.isDestroyed()) return null;
     isOverlayFastBig = true;
     const prevBounds = overlayWindow.getBounds();
+    fastBigPrevBounds = prevBounds;
     const workArea = getActiveWorkArea(prevBounds);
     safeSetBounds(overlayWindow, workArea);
     return { prevBounds, workArea };
   });
 
   ipcMain.handle('overlay:fast-big-end', (_event, prevBounds) => {
+    const targetBounds = prevBounds || fastBigPrevBounds;
+    fastBigPrevBounds = null;
     isOverlayFastBig = false;
-    if (prevBounds && overlayWindow && !overlayWindow.isDestroyed()) {
-      const clamped = clampBoundsToWorkArea(prevBounds, getActiveWorkArea(prevBounds));
+    if (targetBounds && overlayWindow && !overlayWindow.isDestroyed()) {
+      const clamped = clampBoundsToWorkArea(targetBounds, getActiveWorkArea(targetBounds));
       safeSetBounds(overlayWindow, clamped);
+      emitOverlayZone();
+    }
+  });
+
+  ipcMain.handle('printer:setLight', async (_event, { id, on }) => {
+    const driver = drivers.get(id);
+    if (!driver || typeof driver.setLight !== 'function') {
+      return { ok: false, detail: 'Driver not found' };
+    }
+    try {
+      return await driver.setLight(Boolean(on));
+    } catch (err) {
+      return { ok: false, detail: err?.message || 'Light error' };
+    }
+  });
+
+  ipcMain.handle('printer:checkNow', async (_event, id) => {
+    const driver = drivers.get(id);
+    if (!driver || typeof driver.checkNow !== 'function') {
+      return { ok: false };
+    }
+    try {
+      return await driver.checkNow();
+    } catch {
+      return { ok: false };
     }
   });
 
@@ -693,6 +733,15 @@ function setupIpc() {
       previewWindow = null;
     }
   });
+
+  ipcMain.handle('error:sync-ui-state', (_event, state) => {
+    errorUiState = {
+      testErrors: state?.testErrors && typeof state.testErrors === 'object' ? { ...state.testErrors } : {},
+      dismissedErrors:
+        state?.dismissedErrors && typeof state.dismissedErrors === 'object' ? { ...state.dismissedErrors } : {},
+    };
+    broadcast('error:ui-state', errorUiState);
+  });
 }
 
 app.whenReady().then(() => {
@@ -732,7 +781,8 @@ app.on('activate', () => {
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
-    app.quit();
+  for (const id of drivers.keys()) {
+    stopDriver(id);
   }
+  app.quit();
 });

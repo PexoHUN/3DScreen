@@ -1,3 +1,5 @@
+const ERROR_TEST_MODE = 'off';
+
 const isOverlay = new URLSearchParams(window.location.search).get('mode') === 'overlay';
 
 const appMain = document.getElementById('app-main');
@@ -66,6 +68,82 @@ let appSettings = { language: 'en', fastBigZoom: 160, controlsOpacity: 80, refre
 const statuses = new Map();
 const frames = new Map();
 const flvPlayers = new Map();
+const testErrors = new Map();
+const dismissedErrors = new Map();
+const offlineSinceMap = new Map();
+const pinGraceMap = new Map();
+const pendingUnpinIds = new Set();
+const appStartTime = Date.now();
+const STARTUP_GRACE_MS = 6000;
+const OFFLINE_UNPIN_MS = 3000;
+const lastFastCheckAt = new Map();
+let fastCheckCanvas = null;
+let fastCheckCtx = null;
+
+function hasLiveNonBlackFrame(mediaEl, allowTaintedTrue = false) {
+  if (!mediaEl) return false;
+  if (mediaEl.tagName === 'VIDEO') {
+    if (mediaEl.readyState < 2 || mediaEl.videoWidth <= 0 || mediaEl.videoHeight <= 0) {
+      return false;
+    }
+  } else {
+    if (
+      mediaEl.classList.contains('hidden') ||
+      !mediaEl.complete ||
+      mediaEl.naturalWidth <= 0 ||
+      mediaEl.naturalHeight <= 0
+    ) {
+      return false;
+    }
+  }
+  try {
+    if (!fastCheckCanvas) {
+      fastCheckCanvas = document.createElement('canvas');
+      fastCheckCanvas.width = 16;
+      fastCheckCanvas.height = 9;
+      fastCheckCtx = fastCheckCanvas.getContext('2d', { willReadFrequently: true });
+    }
+    if (!fastCheckCtx) return false;
+    fastCheckCtx.drawImage(mediaEl, 0, 0, 16, 9);
+    const data = fastCheckCtx.getImageData(0, 0, 16, 9).data;
+    let sum = 0;
+    const pixels = 16 * 9;
+    for (let i = 0; i < data.length; i += 4) {
+      sum += (data[i] + data[i + 1] + data[i + 2]) / 3;
+    }
+    return sum / pixels > 8;
+  } catch {
+    return Boolean(allowTaintedTrue);
+  }
+}
+
+function maybeTriggerFastCheck(printer, mediaEl, fromMediaEvent = false) {
+  if (!printer || statuses.get(printer.id)?.online) return;
+  const now = Date.now();
+  if (now - (lastFastCheckAt.get(printer.id) || 0) < 4000) return;
+  if (!hasLiveNonBlackFrame(mediaEl, fromMediaEvent)) return;
+  lastFastCheckAt.set(printer.id, now);
+  window.api.checkPrinterNow(printer.id).catch(() => {});
+}
+
+function syncErrorUiStateToMain() {
+  window.api.syncErrorUiState({
+    testErrors: Object.fromEntries(testErrors),
+    dismissedErrors: Object.fromEntries(dismissedErrors),
+  });
+}
+
+window.__testPrinterError = (printerId, message) => {
+  if (!printerId) return;
+  const text = message ? String(message).trim() : '';
+  if (text) {
+    testErrors.set(printerId, text);
+  } else {
+    testErrors.delete(printerId);
+  }
+  syncErrorUiStateToMain();
+  updateCardStatus(printerId);
+};
 
 if (isOverlay) {
   document.documentElement.classList.add('overlay-mode');
@@ -234,6 +312,18 @@ function cleanFilename(raw) {
   return base.replace(/\.(gcode|3mf)$/i, '');
 }
 
+function formatRemainingTime(totalMinutes) {
+  if (typeof totalMinutes !== 'number' || !Number.isFinite(totalMinutes) || totalMinutes <= 0) {
+    return '';
+  }
+  const mins = Math.round(totalMinutes);
+  if (mins <= 0) return '';
+  if (mins < 60) return `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins === 0 ? `${hours}h` : `${hours}h ${remMins}m`;
+}
+
 function formatTelemetry(status) {
   const pct = typeof status?.percent === 'number' ? Math.max(0, Math.min(100, status.percent)) : 0;
   const hasPct = typeof status?.percent === 'number';
@@ -241,8 +331,8 @@ function formatTelemetry(status) {
     typeof status?.layer === 'number' && typeof status?.totalLayers === 'number'
       ? `${window.I18N.t('layerPrefix')} ${status.layer}/${status.totalLayers}`
       : '';
-  const remText =
-    typeof status?.remainingMin === 'number' ? `- ${status.remainingMin}min` : '';
+  const formattedRem = formatRemainingTime(status?.remainingMin);
+  const remText = formattedRem ? `- ${formattedRem}` : '';
   const parts = [layerText, remText].filter(Boolean);
   let metaLabel = parts.join('   ');
   if (!metaLabel) {
@@ -263,9 +353,35 @@ function updateCardStatus(id) {
   if (!card) return;
 
   const status = statuses.get(id);
+  const isOnline = Boolean(status?.online);
   const dot = card.querySelector('.status-dot');
   if (dot) {
-    dot.classList.toggle('online', Boolean(status?.online));
+    dot.classList.toggle('online', isOnline);
+  }
+
+  const powerBadge = card.querySelector('.printer-power-badge');
+  if (powerBadge) {
+    powerBadge.classList.toggle('online', isOnline);
+    powerBadge.classList.toggle('offline', !isOnline);
+    powerBadge.textContent = isOnline ? 'ON' : 'OFF';
+  }
+
+  const lightBtn = card.querySelector('.light-btn');
+  if (lightBtn) {
+    const isLightOn = Boolean(status?.lightOn);
+    lightBtn.disabled = !isOnline;
+    lightBtn.classList.toggle('light-on', isLightOn);
+    lightBtn.title = isLightOn ? 'Kamralámpa: BE' : 'Kamralámpa: KI';
+  }
+
+  const pinBtn = card.querySelector('.pin-btn');
+  if (pinBtn) {
+    pinBtn.disabled = !isOnline;
+  }
+
+  const testErrBtn = card.querySelector('.test-error-btn');
+  if (testErrBtn) {
+    testErrBtn.classList.toggle('test-error-active', testErrors.has(id));
   }
 
   const telemetryBox = card.querySelector('.telemetry-box');
@@ -279,6 +395,28 @@ function updateCardStatus(id) {
     }
     telemetryBox.querySelector('.telemetry-meta').textContent = metaLabel;
     telemetryBox.querySelector('.progress-fill').style.width = `${pct}%`;
+  }
+
+  const driverError = status?.error || null;
+  if (!driverError) {
+    dismissedErrors.delete(id);
+  }
+  const activeDriverError =
+    driverError && dismissedErrors.get(id) !== driverError ? driverError : null;
+  const errorMsg = testErrors.get(id) || activeDriverError || null;
+  card.classList.toggle('has-error', Boolean(errorMsg));
+  const errorBanner = card.querySelector('.printer-error-banner');
+  if (errorBanner) {
+    const errorTextEl = errorBanner.querySelector('.printer-error-text');
+    if (!isOverlay && errorMsg) {
+      if (errorTextEl) errorTextEl.textContent = errorMsg;
+      errorBanner.title = errorMsg;
+      errorBanner.classList.remove('hidden');
+    } else {
+      if (errorTextEl) errorTextEl.textContent = '';
+      errorBanner.title = '';
+      errorBanner.classList.add('hidden');
+    }
   }
 }
 
@@ -315,19 +453,73 @@ function renderPrinters() {
     title.className = 'card-title';
     title.textContent = printer.name;
 
-    titleWrap.append(dot, title);
+    if (!isOverlay) {
+      const powerBadge = document.createElement('span');
+      powerBadge.className = 'printer-power-badge offline';
+      powerBadge.textContent = 'OFF';
+      titleWrap.append(dot, title, powerBadge);
+    } else {
+      titleWrap.append(dot, title);
+    }
     header.appendChild(titleWrap);
 
     if (!isOverlay) {
       const actions = document.createElement('div');
       actions.className = 'card-actions';
 
+      if (ERROR_TEST_MODE === 'on') {
+        const testErrBtn = document.createElement('button');
+        testErrBtn.type = 'button';
+        testErrBtn.className = `icon-btn test-error-btn${testErrors.has(printer.id) ? ' test-error-active' : ''}`;
+        testErrBtn.textContent = 'Teszt hiba';
+        testErrBtn.addEventListener('click', () => {
+          if (testErrors.has(printer.id)) {
+            testErrors.delete(printer.id);
+          } else {
+            testErrors.set(printer.id, 'Teszt nyomtatóhiba: Hőmérséklet / kommunikációs hiba');
+          }
+          syncErrorUiStateToMain();
+          updateCardStatus(printer.id);
+        });
+        actions.appendChild(testErrBtn);
+      }
+
+      const isLightOn = Boolean(statuses.get(printer.id)?.lightOn);
+      const lightBtn = document.createElement('button');
+      lightBtn.type = 'button';
+      lightBtn.className = `icon-btn light-btn${isLightOn ? ' light-on' : ''}`;
+      lightBtn.textContent = '💡';
+      lightBtn.title = isLightOn ? 'Kamralámpa: BE' : 'Kamralámpa: KI';
+      lightBtn.disabled = !statuses.get(printer.id)?.online;
+      lightBtn.addEventListener('click', async () => {
+        if (lightBtn.disabled) return;
+        const wasOn = Boolean(statuses.get(printer.id)?.lightOn);
+        const nextOn = !wasOn;
+        lightBtn.disabled = true;
+        try {
+          const res = await window.api.setPrinterLight(printer.id, nextOn);
+          if (!res || !res.ok) {
+            console.warn('[Light]', printer.name, res?.detail || 'Light command failed');
+            lightBtn.classList.toggle('light-on', wasOn);
+            lightBtn.title = wasOn ? 'Kamralámpa: BE' : 'Kamralámpa: KI';
+          }
+        } catch (err) {
+          console.warn('[Light]', printer.name, err?.message || 'Light IPC error');
+          lightBtn.classList.toggle('light-on', wasOn);
+          lightBtn.title = wasOn ? 'Kamralámpa: BE' : 'Kamralámpa: KI';
+        } finally {
+          lightBtn.disabled = !statuses.get(printer.id)?.online;
+        }
+      });
+
       const pinBtn = document.createElement('button');
       pinBtn.type = 'button';
-      pinBtn.className = `icon-btn${printer.pinned ? ' pinned' : ''}`;
+      pinBtn.className = `icon-btn pin-btn${printer.pinned ? ' pinned' : ''}`;
       pinBtn.textContent = printer.pinned ? window.I18N.t('pinned') : window.I18N.t('pin');
       pinBtn.title = window.I18N.t('pinTooltip');
+      pinBtn.disabled = !statuses.get(printer.id)?.online;
       pinBtn.addEventListener('click', () => {
+        if (pinBtn.disabled) return;
         window.api.savePrinter({ ...printer, pinned: !printer.pinned });
       });
 
@@ -345,7 +537,7 @@ function renderPrinters() {
       delBtn.title = window.I18N.t('delete');
       delBtn.addEventListener('click', () => openDeleteModal(printer));
 
-      actions.append(pinBtn, editBtn, delBtn);
+      actions.append(lightBtn, pinBtn, editBtn, delBtn);
       header.appendChild(actions);
 
       card.draggable = true;
@@ -410,6 +602,9 @@ function renderPrinters() {
       img.className = 'video-feed hidden';
       img.alt = printer.name;
       img.draggable = false;
+      img.addEventListener('load', () => {
+        maybeTriggerFastCheck(printer, img, true);
+      });
       const cachedFrame = frames.get(printer.id);
       if (cachedFrame) {
         img.src = `data:image/jpeg;base64,${cachedFrame}`;
@@ -429,6 +624,7 @@ function renderPrinters() {
       img.addEventListener('load', () => {
         img.classList.remove('hidden');
         placeholder.classList.add('hidden');
+        maybeTriggerFastCheck(printer, img, true);
       });
       img.addEventListener('error', () => {
         if (!customUrl && !triedFallback) {
@@ -448,11 +644,40 @@ function renderPrinters() {
       video.muted = true;
       video.autoplay = true;
       video.playsInline = true;
+      video.addEventListener('loadeddata', () => maybeTriggerFastCheck(printer, video, true));
+      video.addEventListener('playing', () => maybeTriggerFastCheck(printer, video, true));
       videoWrap.append(video, placeholder);
       attachFlvPlayer(printer, video, placeholder);
     }
 
     card.append(header, videoWrap);
+
+    const createErrorBanner = () => {
+      const errorBanner = document.createElement('div');
+      errorBanner.className = 'printer-error-banner hidden';
+      const errorTextEl = document.createElement('span');
+      errorTextEl.className = 'printer-error-text';
+      const dismissBtn = document.createElement('button');
+      dismissBtn.type = 'button';
+      dismissBtn.className = 'printer-error-dismiss';
+      dismissBtn.title = 'Hiba bezárása';
+      dismissBtn.textContent = '×';
+      dismissBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (testErrors.has(printer.id)) {
+          testErrors.delete(printer.id);
+        } else {
+          const curErr = statuses.get(printer.id)?.error;
+          if (curErr) {
+            dismissedErrors.set(printer.id, curErr);
+          }
+        }
+        syncErrorUiStateToMain();
+        updateCardStatus(printer.id);
+      });
+      errorBanner.append(errorTextEl, dismissBtn);
+      return errorBanner;
+    };
 
     if (printer.type === 'bambu' || printer.type === 'rinkhals') {
       const telemetryBox = document.createElement('div');
@@ -467,7 +692,12 @@ function renderPrinters() {
           <div class="progress-fill" style="width: 0%"></div>
         </div>
       `;
+      if (!isOverlay) {
+        telemetryBox.appendChild(createErrorBanner());
+      }
       card.appendChild(telemetryBox);
+    } else if (!isOverlay) {
+      card.appendChild(createErrorBanner());
     }
 
     printerGrid.appendChild(card);
@@ -773,6 +1003,12 @@ fastBigBtn.addEventListener('pointerdown', async (e) => {
     window.removeEventListener('pointercancel', restore);
     window.removeEventListener('blur', restore);
 
+    if (resizeRafId !== null) {
+      cancelAnimationFrame(resizeRafId);
+      resizeRafId = null;
+    }
+    pendingResize = null;
+
     printerGrid.style.transition = 'none';
     printerGrid.style.opacity = '0';
     overlayControls.style.transition = 'none';
@@ -792,11 +1028,10 @@ fastBigBtn.addEventListener('pointerdown', async (e) => {
     printerGrid.style.transform = '';
     printerGrid.style.transformOrigin = '';
 
+    await window.api.fastBigEnd(savedPrevBounds || null);
     isFastBig = false;
-    applyOverlayScale(previousZoom, false);
-    if (savedPrevBounds) {
-      await window.api.fastBigEnd(savedPrevBounds);
-    }
+    lastSentSize = { w: 0, h: 0, growOnly: false };
+    applyOverlayScale(previousZoom, true);
     await nextFrame();
     printerGrid.style.opacity = '';
     printerGrid.style.transition = '';
@@ -883,9 +1118,73 @@ window.api.onPrinterStatus((status) => {
   updateCardStatus(status.id);
 });
 
+function evaluatePrinterConnections() {
+  const now = Date.now();
+  for (const printer of printers) {
+    const status = statuses.get(printer.id);
+    const isOnline = Boolean(status?.online);
+
+    if (isOnline) {
+      offlineSinceMap.delete(printer.id);
+      pendingUnpinIds.delete(printer.id);
+      continue;
+    }
+
+    if (status?.connectionState === 'connecting') {
+      continue;
+    }
+
+    if (!offlineSinceMap.has(printer.id)) {
+      offlineSinceMap.set(printer.id, now);
+    }
+
+    const startupReady = now - appStartTime >= STARTUP_GRACE_MS;
+    const pinGraceReady = now - (pinGraceMap.get(printer.id) || 0) >= STARTUP_GRACE_MS;
+    const offlineDurationReady = now - offlineSinceMap.get(printer.id) >= OFFLINE_UNPIN_MS;
+
+    if (
+      printer.pinned &&
+      startupReady &&
+      pinGraceReady &&
+      offlineDurationReady &&
+      !pendingUnpinIds.has(printer.id)
+    ) {
+      pendingUnpinIds.add(printer.id);
+      window.api.savePrinter({ ...printer, pinned: false }).catch(() => {
+        pendingUnpinIds.delete(printer.id);
+      });
+    }
+  }
+}
+
+setInterval(evaluatePrinterConnections, 1000);
+
+setInterval(() => {
+  for (const printer of getVisiblePrinters()) {
+    if (statuses.get(printer.id)?.online) continue;
+    const card = printerGrid.querySelector(`[data-printer-id="${printer.id}"]`);
+    if (!card) continue;
+    const mediaEl = card.querySelector('video.video-feed, img.video-feed');
+    if (mediaEl) {
+      maybeTriggerFastCheck(printer, mediaEl, false);
+    }
+  }
+}, 4000);
+
 window.api.onPrintersUpdated((updated) => {
+  const prevById = new Map(printers.map((p) => [p.id, p]));
+  const now = Date.now();
+  for (const next of updated) {
+    const prev = prevById.get(next.id);
+    if (next.pinned && (!prev || !prev.pinned)) {
+      pinGraceMap.set(next.id, now);
+      offlineSinceMap.delete(next.id);
+      pendingUnpinIds.delete(next.id);
+    }
+  }
   printers = updated;
   renderPrinters();
+  evaluatePrinterConnections();
 });
 
 window.api.onSettingsUpdated((updated) => {
@@ -898,6 +1197,20 @@ window.api.onOverlayZoneChanged((zone) => {
     return;
   }
   applyZoneClasses(zone);
+});
+
+window.api.onErrorUiState((state) => {
+  testErrors.clear();
+  for (const [id, msg] of Object.entries(state?.testErrors || {})) {
+    testErrors.set(id, msg);
+  }
+  dismissedErrors.clear();
+  for (const [id, msg] of Object.entries(state?.dismissedErrors || {})) {
+    dismissedErrors.set(id, msg);
+  }
+  for (const printer of getVisiblePrinters()) {
+    updateCardStatus(printer.id);
+  }
 });
 
 (async function init() {

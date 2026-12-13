@@ -17,6 +17,27 @@ function buildAuthPacket(accessCode) {
   return buf;
 }
 
+function formatBambuError(printError, hmsList, gcodeState) {
+  if (Array.isArray(hmsList) && hmsList.length > 0) {
+    const item = hmsList[0];
+    if (item && item.attr !== undefined && item.code !== undefined) {
+      const a = (Number(item.attr) >>> 0).toString(16).toUpperCase().padStart(8, '0');
+      const c = (Number(item.code) >>> 0).toString(16).toUpperCase().padStart(8, '0');
+      return `HMS_${a.slice(0, 4)}_${a.slice(4, 8)}_${c.slice(0, 4)}_${c.slice(4, 8)}`;
+    }
+    return 'Printer HMS error';
+  }
+  const errCode = Number(printError);
+  if (Number.isFinite(errCode) && errCode !== 0) {
+    const hex = (errCode >>> 0).toString(16).toUpperCase();
+    return `Printer error (0x${hex})`;
+  }
+  if (gcodeState === 'FAILED') {
+    return 'Print failed';
+  }
+  return null;
+}
+
 class BambuDriver {
   constructor(printer, { onFrame, onStatus }) {
     this.printer = printer;
@@ -27,9 +48,12 @@ class BambuDriver {
     this.camTimer = null;
     this.mqttClient = null;
     this.mqttTimer = null;
+    this.lastPrintError = 0;
+    this.lastHms = [];
     this.status = {
       id: printer.id,
       online: false,
+      connectionState: 'connecting',
       hasTelemetry: true,
       percent: null,
       layer: null,
@@ -37,11 +61,14 @@ class BambuDriver {
       remainingMin: null,
       state: null,
       filename: null,
+      error: null,
+      lightOn: false,
     };
   }
 
   start() {
     this.stopped = false;
+    this.status.connectionState = 'connecting';
     this.emitStatus();
     this.connectCamera();
     this.connectMqtt();
@@ -112,6 +139,10 @@ class BambuDriver {
     const scheduleReconnect = (err) => {
       if (err) {
         console.warn(`[Bambu CAM ${this.printer.name}]`, err.message || err);
+        if (!this.status.online && this.status.connectionState === 'connecting') {
+          this.status.connectionState = 'offline';
+          this.emitStatus();
+        }
       }
       if (this.camSocket === socket) {
         this.camSocket.removeAllListeners();
@@ -136,6 +167,10 @@ class BambuDriver {
     const accessCode = String(this.printer.accessCode || '').trim();
     const serial = (this.printer.serial || '').trim().toUpperCase();
     if (this.stopped || !ip || !accessCode || !serial) {
+      if (!this.stopped) {
+        this.status.connectionState = 'offline';
+        this.emitStatus();
+      }
       return;
     }
 
@@ -166,6 +201,7 @@ class BambuDriver {
       if (this.stopped) return;
       console.log(`[Bambu MQTT ${this.printer.name}] Connected -> ${reportTopic}`);
       this.status.online = true;
+      this.status.connectionState = 'connected';
       this.emitStatus();
       if (serial) {
         client.subscribe(reportTopic, { qos: 0 }, (err) => {
@@ -230,6 +266,27 @@ class BambuDriver {
           this.status.filename = rawName || null;
           changed = true;
         }
+        if (print.print_error !== undefined) {
+          this.lastPrintError = Number(print.print_error) || 0;
+        }
+        if (Array.isArray(print.hms)) {
+          this.lastHms = print.hms;
+        }
+        if (Array.isArray(print.lights_report)) {
+          const chamber = print.lights_report.find((item) => item && item.node === 'chamber_light');
+          if (chamber) {
+            const nextLight = chamber.mode === 'on';
+            if (this.status.lightOn !== nextLight) {
+              this.status.lightOn = nextLight;
+              changed = true;
+            }
+          }
+        }
+        const nextError = formatBambuError(this.lastPrintError, this.lastHms, this.status.state);
+        if (this.status.error !== nextError) {
+          this.status.error = nextError;
+          changed = true;
+        }
         if (changed) {
           this.status.online = true;
           this.emitStatus();
@@ -242,8 +299,9 @@ class BambuDriver {
       if (err) {
         console.warn(`[Bambu MQTT ${this.printer.name}] Error: ${err.code || ''} ${err.message}`);
       }
-      if (this.status.online) {
+      if (this.status.online || this.status.connectionState !== 'offline') {
         this.status.online = false;
+        this.status.connectionState = 'offline';
         this.emitStatus();
       }
     };
@@ -251,6 +309,64 @@ class BambuDriver {
     client.on('error', (err) => markOffline(err));
     client.on('close', () => markOffline(null));
     client.on('offline', () => markOffline(null));
+  }
+
+  async setLight(on) {
+    if (this.stopped) return { ok: false };
+    const serial = (this.printer.serial || '').trim().toUpperCase();
+    if (!this.mqttClient || !this.mqttClient.connected || !serial) {
+      return { ok: false };
+    }
+    const nextOn = Boolean(on);
+    this.mqttClient.publish(
+      `device/${serial}/request`,
+      JSON.stringify({
+        system: {
+          sequence_id: '0',
+          command: 'ledctrl',
+          led_node: 'chamber_light',
+          led_mode: nextOn ? 'on' : 'off',
+          led_on_time: 500,
+          led_off_time: 500,
+          loop_times: 0,
+          interval_time: 0,
+        },
+      }),
+      { qos: 0 }
+    );
+    this.status.lightOn = nextOn;
+    this.emitStatus();
+    return { ok: true, lightOn: nextOn };
+  }
+
+  checkNow() {
+    if (this.stopped || this.status.online) {
+      return { ok: true, alreadyOnline: true };
+    }
+    try {
+      const serial = (this.printer.serial || '').trim().toUpperCase();
+      if (this.mqttClient) {
+        if (this.mqttClient.connected && serial) {
+          this.mqttClient.publish(
+            `device/${serial}/request`,
+            JSON.stringify({ pushing: { sequence_id: '0', command: 'pushall' } }),
+            { qos: 0 }
+          );
+        } else if (typeof this.mqttClient.reconnect === 'function') {
+          this.mqttClient.reconnect();
+        }
+      } else {
+        this.connectMqtt();
+      }
+      if (!this.camSocket && !this.stopped) {
+        clearTimeout(this.camTimer);
+        this.camTimer = null;
+        this.connectCamera();
+      }
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, detail: err?.message || 'checkNow failed' };
+    }
   }
 }
 

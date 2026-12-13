@@ -3,9 +3,9 @@ const http = require('http');
 const POLL_INTERVAL_MS = 3000;
 const REQUEST_TIMEOUT_MS = 3000;
 
-function fetchJson(url) {
+function fetchJson(url, timeoutMs = REQUEST_TIMEOUT_MS) {
   return new Promise((resolve, reject) => {
-    const req = http.get(url, { timeout: REQUEST_TIMEOUT_MS }, (res) => {
+    const req = http.get(url, { timeout: timeoutMs }, (res) => {
       if (res.statusCode < 200 || res.statusCode >= 300) {
         res.resume();
         reject(new Error(`HTTP ${res.statusCode}`));
@@ -32,6 +32,97 @@ function fetchJson(url) {
   });
 }
 
+function httpJsonRequest(url, method = 'GET', timeoutMs = 3500) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (result) => {
+      if (!settled) {
+        settled = true;
+        resolve(result);
+      }
+    };
+    try {
+      const req = http.request(url, { method, timeout: timeoutMs }, (res) => {
+        let raw = '';
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          raw += chunk;
+        });
+        res.on('end', () => {
+          let parsed = null;
+          try {
+            parsed = raw ? JSON.parse(raw) : null;
+          } catch {
+          }
+          const okStatus = res.statusCode >= 200 && res.statusCode < 300;
+          if (okStatus && !parsed?.error) {
+            done({ ok: true, data: parsed });
+          } else {
+            const detail =
+              parsed?.error?.message ||
+              (typeof parsed?.error === 'string' ? parsed.error : '') ||
+              `HTTP ${res.statusCode}`;
+            done({ ok: false, detail });
+          }
+        });
+      });
+      req.on('timeout', () => {
+        req.destroy();
+        done({ ok: false, detail: 'Request timeout' });
+      });
+      req.on('error', (err) => {
+        done({ ok: false, detail: err?.code || err?.message || 'Request error' });
+      });
+      req.end();
+    } catch (err) {
+      done({ ok: false, detail: err?.message || 'Invalid URL' });
+    }
+  });
+}
+
+async function fetchMoonrakerLightStatus(ip, port = 7125) {
+  const res = await httpJsonRequest(
+    `http://${ip}:${port}/machine/device_power/devices`,
+    'GET',
+    3500
+  );
+  if (!res.ok) return null;
+  const devices = Array.isArray(res.data?.result?.devices) ? res.data.result.devices : [];
+  const matched =
+    devices.find((d) => d && d.device === 'chamber_light') ||
+    devices.find((d) => d && /light|led/i.test(String(d.device || '')));
+  const deviceName = matched?.device || 'chamber_light';
+  const lightOn = matched && typeof matched.status === 'string' ? matched.status === 'on' : null;
+  return { deviceName, lightOn };
+}
+
+async function setMoonrakerLight(ip, port = 7125, on = true, currentLightOn = false, cachedDevice = null) {
+  let deviceName = cachedDevice;
+  if (!deviceName) {
+    const info = await fetchMoonrakerLightStatus(ip, port);
+    deviceName = info?.deviceName || 'chamber_light';
+  }
+  const action = on ? 'on' : 'off';
+  const primaryUrl = `http://${ip}:${port}/machine/device_power/device?device=${encodeURIComponent(
+    deviceName
+  )}&action=${action}`;
+  let res = await httpJsonRequest(primaryUrl, 'POST', 3500);
+  if (!res.ok) {
+    const fallbackUrl = `http://${ip}:${port}/machine/device_power/${action}?${encodeURIComponent(
+      deviceName
+    )}`;
+    res = await httpJsonRequest(fallbackUrl, 'POST', 3500);
+  }
+  if (!res.ok) {
+    console.warn('[Anycubic Light] error:', res.detail);
+    return { ok: false, lightOn: Boolean(currentLightOn), detail: res.detail, deviceName };
+  }
+  const resultState = res.data?.result?.[deviceName];
+  const lightOn = typeof resultState === 'string' ? resultState === 'on' : Boolean(on);
+  console.log('[Anycubic Light]', deviceName, '->', lightOn ? 'on' : 'off');
+  return { ok: true, lightOn, deviceName };
+}
+
 class RinkhalsDriver {
   constructor(printer, { onStatus, pollIntervalMs }) {
     this.printer = printer;
@@ -51,6 +142,8 @@ class RinkhalsDriver {
       remainingMin: null,
       state: null,
       filename: null,
+      error: null,
+      lightOn: false,
     };
   }
 
@@ -103,7 +196,7 @@ class RinkhalsDriver {
     try {
       await fetchJson(`${baseUrl}/printer/info`);
       const data = await fetchJson(
-        `${baseUrl}/printer/objects/query?extruder&heater_bed&print_stats&virtual_sdcard&display_status`
+        `${baseUrl}/printer/objects/query?webhooks&extruder&heater_bed&print_stats&virtual_sdcard&display_status`
       );
       if (this.stopped) return;
 
@@ -131,13 +224,36 @@ class RinkhalsDriver {
         }
 
         const info = s.print_stats?.info;
+        const webhookState = s.webhooks?.state;
+        const printState = s.print_stats?.state;
+        let errorMsg = null;
+        if (webhookState === 'error' || webhookState === 'shutdown' || printState === 'error') {
+          const rawMsg = s.webhooks?.state_message || s.print_stats?.message || '';
+          errorMsg = String(rawMsg).trim() || (webhookState === 'shutdown' ? 'Printer shutdown' : 'Printer error');
+        }
         this.status.online = true;
         this.status.percent = progress !== null ? Math.round(progress * 100) : null;
-        this.status.state = s.print_stats?.state || null;
+        this.status.state = printState || null;
         this.status.filename = filename;
         this.status.layer = typeof info?.current_layer === 'number' ? info.current_layer : null;
         this.status.totalLayers = typeof info?.total_layer === 'number' ? info.total_layer : null;
         this.status.remainingMin = remainingSec !== null ? Math.round(remainingSec / 60) : null;
+        this.status.error = errorMsg;
+        if (!this.lightDeviceName) {
+          const lightInfo = await fetchMoonrakerLightStatus(ip, port).catch(() => null);
+          if (lightInfo) {
+            this.lightDeviceName = lightInfo.deviceName;
+            if (typeof lightInfo.lightOn === 'boolean') {
+              this.status.lightOn = lightInfo.lightOn;
+              console.log(
+                '[Anycubic Light]',
+                this.lightDeviceName,
+                '->',
+                this.status.lightOn ? 'on' : 'off'
+              );
+            }
+          }
+        }
         this.emitStatus();
       }
     } catch {
@@ -149,6 +265,35 @@ class RinkhalsDriver {
       this.polling = false;
     }
   }
+
+  async setLight(on) {
+    if (this.stopped) return { ok: false, lightOn: this.status.lightOn, detail: 'Driver stopped' };
+    const ip = String(this.printer.ip || '').trim();
+    if (!ip) return { ok: false, lightOn: this.status.lightOn, detail: 'Missing IP' };
+    const port = Number(this.printer.port) || 7125;
+    try {
+      const res = await setMoonrakerLight(ip, port, on, this.status.lightOn, this.lightDeviceName);
+      if (res.deviceName) this.lightDeviceName = res.deviceName;
+      if (res.ok) {
+        this.status.lightOn = res.lightOn;
+        this.emitStatus();
+      }
+      return res;
+    } catch (err) {
+      return { ok: false, lightOn: this.status.lightOn, detail: err?.message || 'Light error' };
+    }
+  }
+
+  async checkNow() {
+    if (this.stopped || this.status.online) {
+      return { ok: true, alreadyOnline: true };
+    }
+    if (this.polling) {
+      return { ok: true, busy: true };
+    }
+    await this.poll();
+    return { ok: true };
+  }
 }
 
-module.exports = { RinkhalsDriver };
+module.exports = { RinkhalsDriver, setMoonrakerLight };
