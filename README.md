@@ -29,13 +29,9 @@
 
 ## 📸 Screenshots
 
-<!--
 | Normal Mode | Overlay HUD Mode |
 | :---: | :---: |
 | ![Normal Mode](docs/screenshot-normal.png) | ![Overlay Mode](docs/screenshot-overlay.png) |
--->
-
-*Screenshots coming soon — drop images into `docs/` and uncomment the table above.*
 
 ---
 

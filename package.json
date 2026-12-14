@@ -39,11 +39,16 @@
       "icon": "assets/icon.ico"
     },
     "nsis": {
+      "artifactName": "PrintDeck-Setup-win.exe",
       "installerIcon": "assets/icon.ico",
       "uninstallerIcon": "assets/icon.ico",
       "installerHeaderIcon": "assets/icon.ico"
     },
+    "portable": {
+      "artifactName": "PrintDeck-Portable-win.exe"
+    },
     "mac": {
+      "artifactName": "PrintDeck-mac.dmg",
       "category": "public.app-category.utilities",
       "target": [
         "dmg"
