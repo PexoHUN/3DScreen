@@ -48,10 +48,26 @@ const fieldPort = document.getElementById('field-port');
 const fieldAccessCode = document.getElementById('field-access-code');
 const fieldSerial = document.getElementById('field-serial');
 const fieldStreamUrl = document.getElementById('field-stream-url');
+const fieldEwelinkDevice = document.getElementById('field-ewelink-device');
 const bambuFields = document.getElementById('bambu-fields');
 const rinkhalsFields = document.getElementById('rinkhals-fields');
 const anycubicFields = document.getElementById('anycubic-fields');
 const cancelBtn = document.getElementById('cancel-btn');
+
+const ewelinkSidebar = document.getElementById('ewelink-sidebar');
+const ewelinkSidebarToggle = document.getElementById('ewelink-sidebar-toggle');
+const ewelinkLoggedOut = document.getElementById('ewelink-logged-out');
+const ewelinkLoggedIn = document.getElementById('ewelink-logged-in');
+const ewelinkRegion = document.getElementById('ewelink-region');
+const ewelinkEmail = document.getElementById('ewelink-email');
+const ewelinkPassword = document.getElementById('ewelink-password');
+const ewelinkLoginBtn = document.getElementById('ewelink-login-btn');
+const ewelinkError = document.getElementById('ewelink-error');
+const ewelinkEmailLabel = document.getElementById('ewelink-email-label');
+const ewelinkEditBtn = document.getElementById('ewelink-edit-btn');
+const ewelinkRefreshBtn = document.getElementById('ewelink-refresh-btn');
+const ewelinkLogoutBtn = document.getElementById('ewelink-logout-btn');
+const ewelinkDeviceList = document.getElementById('ewelink-device-list');
 
 const OVERLAY_BASE_SCALE = 0.8;
 
@@ -68,6 +84,19 @@ let appSettings = { language: 'en', fastBigZoom: 160, controlsOpacity: 80, refre
 const statuses = new Map();
 const frames = new Map();
 const flvPlayers = new Map();
+let ewelinkState = { loggedIn: false, email: '', region: 'eu', devices: [] };
+let ewelinkEditMode = false;
+let isClosingEdit = false;
+let ewelinkJustToggledEdit = false;
+let lastPoppedEwelinkId = null;
+let ewelinkPinnedIds = [];
+try {
+  const savedPins = JSON.parse(localStorage.getItem('ewelinkPinnedIds') || '[]');
+  if (Array.isArray(savedPins)) {
+    ewelinkPinnedIds = savedPins.map(String);
+  }
+} catch {
+}
 const testErrors = new Map();
 const dismissedErrors = new Map();
 const offlineSinceMap = new Map();
@@ -145,6 +174,29 @@ window.__testPrinterError = (printerId, message) => {
   updateCardStatus(printerId);
 };
 
+function triggerOneShotClass(el, cls, ms = 420) {
+  if (!el) return;
+  el.classList.remove('anim-light-on', 'anim-light-off', 'anim-power-on', 'anim-power-off', 'ew-flash');
+  void el.offsetWidth;
+  el.classList.add(cls);
+  setTimeout(() => el.classList.remove(cls), ms);
+}
+
+if (!isOverlay) {
+  let wasHidden = false;
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      wasHidden = true;
+    } else if (wasHidden && appMain) {
+      wasHidden = false;
+      appMain.classList.remove('mode-restore-anim');
+      void appMain.offsetWidth;
+      appMain.classList.add('mode-restore-anim');
+      setTimeout(() => appMain.classList.remove('mode-restore-anim'), 340);
+    }
+  });
+}
+
 if (isOverlay) {
   document.documentElement.classList.add('overlay-mode');
   document.body.classList.add('overlay-mode');
@@ -182,19 +234,35 @@ function sendOverlayResize(w, h, growOnly = false) {
 function syncOverlayWindowSize(allowShrink = true) {
   if (!isOverlay || isFastBig) return;
   const pad = 2;
+  const bottomMargin = 3;
+  const rightMargin = 4;
   const gap = 6;
+  const scale = overlayScale * OVERLAY_BASE_SCALE;
   const rect = printerGrid.getBoundingClientRect();
-  const controlsW = overlayControls.scrollWidth || 0;
-  const controlsH = overlayControls.offsetHeight || 0;
-  if (rect.width > 0 && rect.height > 0) {
+  const gridW = Math.max(rect.width, (printerGrid.scrollWidth || 0) * scale);
+  const gridH = Math.max(rect.height, (printerGrid.scrollHeight || 0) * scale);
+  const controlsRect = overlayControls.getBoundingClientRect();
+  const controlsW = Math.max(overlayControls.scrollWidth || 0, controlsRect.width || 0);
+  const controlsH = Math.max(overlayControls.offsetHeight || 0, controlsRect.height || 0);
+  const cards = printerGrid.querySelectorAll('.printer-card');
+  let maxCardBottom = 0;
+  let maxCardRight = 0;
+  for (const card of cards) {
+    const cRect = card.getBoundingClientRect();
+    if (cRect.bottom > maxCardBottom) maxCardBottom = cRect.bottom;
+    if (cRect.right > maxCardRight) maxCardRight = cRect.right;
+  }
+  const visualH = maxCardBottom > 0 ? maxCardBottom : pad + controlsH + gap + gridH;
+  const visualW = Math.max(gridW, controlsW, currentZone.endsWith('left') ? maxCardRight : 0);
+  if (gridW > 0 && gridH > 0) {
     if (!allowShrink) {
-      const neededW = Math.ceil(Math.max(rect.width, controlsW) + 24);
-      const neededH = Math.ceil(controlsH + gap + rect.height + 24);
+      const neededW = Math.ceil(visualW + 12);
+      const neededH = Math.ceil(visualH + 12);
       sendOverlayResize(neededW, neededH, true);
       return;
     }
-    const neededW = Math.ceil(Math.max(rect.width, controlsW) + pad * 2);
-    const neededH = Math.ceil(controlsH + gap + rect.height + pad * 2);
+    const neededW = Math.ceil(visualW + rightMargin);
+    const neededH = Math.ceil(visualH + bottomMargin);
     sendOverlayResize(neededW, neededH, false);
   }
 }
@@ -354,6 +422,8 @@ function updateCardStatus(id) {
 
   const status = statuses.get(id);
   const isOnline = Boolean(status?.online);
+  const rawState = String(status?.state || '').toUpperCase();
+  card.classList.toggle('is-printing', isOnline && (rawState === 'RUNNING' || rawState === 'PRINTING'));
   const dot = card.querySelector('.status-dot');
   if (dot) {
     dot.classList.toggle('online', isOnline);
@@ -372,6 +442,20 @@ function updateCardStatus(id) {
     lightBtn.disabled = !isOnline;
     lightBtn.classList.toggle('light-on', isLightOn);
     lightBtn.title = isLightOn ? 'Kamralámpa: BE' : 'Kamralámpa: KI';
+  }
+
+  const powerPlugBtn = card.querySelector('.power-plug-btn');
+  if (powerPlugBtn) {
+    const devId = powerPlugBtn.dataset.ewelinkId;
+    const dev = (ewelinkState.devices || []).find((d) => d.id === devId);
+    const isPlugOnline = Boolean(dev && dev.online);
+    const isPlugOn = Boolean(dev && dev.isOn);
+    powerPlugBtn.disabled = !isPlugOnline;
+    powerPlugBtn.classList.toggle('power-on', isPlugOn);
+    powerPlugBtn.classList.toggle('power-off', !isPlugOn);
+    powerPlugBtn.title = dev
+      ? `${dev.name}: ${dev.online ? (dev.isOn ? 'BE' : 'KI') : 'Offline'}`
+      : 'eWeLink eszköz nem található';
   }
 
   const pinBtn = card.querySelector('.pin-btn');
@@ -498,7 +582,9 @@ function renderPrinters() {
         lightBtn.disabled = true;
         try {
           const res = await window.api.setPrinterLight(printer.id, nextOn);
-          if (!res || !res.ok) {
+          if (res?.ok) {
+            triggerOneShotClass(lightBtn, nextOn ? 'anim-light-on' : 'anim-light-off');
+          } else {
             console.warn('[Light]', printer.name, res?.detail || 'Light command failed');
             lightBtn.classList.toggle('light-on', wasOn);
             lightBtn.title = wasOn ? 'Kamralámpa: BE' : 'Kamralámpa: KI';
@@ -537,7 +623,43 @@ function renderPrinters() {
       delBtn.title = window.I18N.t('delete');
       delBtn.addEventListener('click', () => openDeleteModal(printer));
 
-      actions.append(lightBtn, pinBtn, editBtn, delBtn);
+      actions.append(lightBtn);
+
+      if (printer.ewelinkDeviceId) {
+        const powerPlugBtn = document.createElement('button');
+        powerPlugBtn.type = 'button';
+        powerPlugBtn.className = 'icon-btn power-plug-btn';
+        powerPlugBtn.dataset.ewelinkId = printer.ewelinkDeviceId;
+        powerPlugBtn.textContent = '⏻';
+        powerPlugBtn.addEventListener('click', async () => {
+          if (powerPlugBtn.disabled) return;
+          const dev = (ewelinkState.devices || []).find((d) => d.id === printer.ewelinkDeviceId);
+          if (!dev || !dev.online) return;
+          const wasOn = Boolean(dev.isOn);
+          const curStatus = statuses.get(printer.id);
+          const rawState = String(curStatus?.state || '').toUpperCase();
+          if (wasOn && (rawState === 'RUNNING' || rawState === 'PRINTING')) {
+            if (!window.confirm('A nyomtató épp nyomtat! Biztosan áramtalanítod?')) {
+              return;
+            }
+          }
+          powerPlugBtn.disabled = true;
+          try {
+            const res = await window.api.setEwelinkPower(printer.ewelinkDeviceId, !wasOn);
+            if (res?.ok) {
+              triggerOneShotClass(powerPlugBtn, !wasOn ? 'anim-power-on' : 'anim-power-off');
+            }
+            if (res?.state) {
+              applyEwelinkState(res.state);
+            }
+          } finally {
+            updateCardStatus(printer.id);
+          }
+        });
+        actions.append(powerPlugBtn);
+      }
+
+      actions.append(pinBtn, editBtn, delBtn);
       header.appendChild(actions);
 
       card.draggable = true;
@@ -604,6 +726,7 @@ function renderPrinters() {
       img.draggable = false;
       img.addEventListener('load', () => {
         maybeTriggerFastCheck(printer, img, true);
+        if (isOverlay) requestAnimationFrame(() => syncOverlayWindowSize(true));
       });
       const cachedFrame = frames.get(printer.id);
       if (cachedFrame) {
@@ -625,6 +748,7 @@ function renderPrinters() {
         img.classList.remove('hidden');
         placeholder.classList.add('hidden');
         maybeTriggerFastCheck(printer, img, true);
+        if (isOverlay) requestAnimationFrame(() => syncOverlayWindowSize(true));
       });
       img.addEventListener('error', () => {
         if (!customUrl && !triedFallback) {
@@ -644,6 +768,9 @@ function renderPrinters() {
       video.muted = true;
       video.autoplay = true;
       video.playsInline = true;
+      video.addEventListener('loadedmetadata', () => {
+        if (isOverlay) requestAnimationFrame(() => syncOverlayWindowSize(true));
+      });
       video.addEventListener('loadeddata', () => maybeTriggerFastCheck(printer, video, true));
       video.addEventListener('playing', () => maybeTriggerFastCheck(printer, video, true));
       videoWrap.append(video, placeholder);
@@ -703,6 +830,10 @@ function renderPrinters() {
     printerGrid.appendChild(card);
     updateCardStatus(printer.id);
   }
+
+  if (isOverlay) {
+    requestAnimationFrame(() => syncOverlayWindowSize(true));
+  }
 }
 
 function updateTypeFields() {
@@ -734,6 +865,7 @@ function openModal(printer = null) {
   fieldAccessCode.value = printer ? printer.accessCode || '' : '';
   fieldSerial.value = printer ? printer.serial || '' : '';
   fieldStreamUrl.value = printer ? printer.streamUrl || '' : '';
+  populateEwelinkSelect(printer ? printer.ewelinkDeviceId || '' : '');
   updateTypeFields();
   modalBackdrop.classList.remove('hidden');
 }
@@ -917,7 +1049,34 @@ importProfileBtn.addEventListener('click', async () => {
   setProfilesStatus(`${window.I18N.t('importedCount', { added: res.added })}${skippedInfo}.`);
 });
 
-overlayBtn.addEventListener('click', () => window.api.enterOverlay());
+let wasOverlayMode = false;
+
+function triggerOneShotClass(el, cls, ms = 420) {
+  if (!el) return;
+  el.classList.remove('anim-light-on', 'anim-light-off', 'anim-power-on', 'anim-power-off', 'ew-flash');
+  void el.offsetWidth;
+  el.classList.add(cls);
+  setTimeout(() => el.classList.remove(cls), ms);
+}
+
+if (!isOverlay) {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && wasOverlayMode && appMain) {
+      wasOverlayMode = false;
+      appMain.classList.remove('mode-restore-anim');
+      void appMain.offsetWidth;
+      appMain.classList.add('mode-restore-anim');
+      setTimeout(() => appMain.classList.remove('mode-restore-anim'), 340);
+    }
+  });
+}
+
+overlayBtn.addEventListener('click', async () => {
+  const ok = await window.api.enterOverlay();
+  if (ok) {
+    wasOverlayMode = true;
+  }
+});
 exitOverlayBtn.addEventListener('click', () => window.api.enterNormal());
 
 const commitSliderZoom = async () => {
@@ -935,6 +1094,7 @@ const commitSliderZoom = async () => {
   overlayControls.style.width = '';
   overlayControls.style.zIndex = '';
   const updated = await window.api.setOverlayScale(Number(zoomSlider.value) / 100);
+  lastSentSize = { w: 0, h: 0, growOnly: false };
   updateControlsCompactState(Math.round(updated * 100));
   applyOverlayScale(updated, true);
   if (pendingZone) {
@@ -1093,6 +1253,7 @@ printerForm.addEventListener('submit', async (e) => {
     accessCode: fieldAccessCode.value,
     serial: fieldSerial.value,
     streamUrl: fieldStreamUrl.value,
+    ewelinkDeviceId: fieldEwelinkDevice ? fieldEwelinkDevice.value : '',
     pinned: existing ? existing.pinned : false,
   });
   closeModal();
@@ -1185,6 +1346,7 @@ window.api.onPrintersUpdated((updated) => {
   printers = updated;
   renderPrinters();
   evaluatePrinterConnections();
+  renderEwelinkSettings();
 });
 
 window.api.onSettingsUpdated((updated) => {
@@ -1213,8 +1375,383 @@ window.api.onErrorUiState((state) => {
   }
 });
 
+function populateEwelinkSelect(selectedId = '') {
+  if (!fieldEwelinkDevice) return;
+  fieldEwelinkDevice.innerHTML = '<option value="">Nincs</option>';
+  for (const dev of ewelinkState.devices || []) {
+    const opt = document.createElement('option');
+    opt.value = dev.id;
+    opt.textContent = `${dev.name}${dev.online ? '' : ' (Offline)'}`;
+    fieldEwelinkDevice.appendChild(opt);
+  }
+  fieldEwelinkDevice.value = selectedId || '';
+}
+
+function isPlugAssignedPrinterPrinting(deviceId) {
+  for (const p of printers) {
+    if (p.ewelinkDeviceId !== deviceId) continue;
+    const rawState = String(statuses.get(p.id)?.state || '').toUpperCase();
+    if (rawState === 'RUNNING' || rawState === 'PRINTING') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function createSwitchEl(checked, disabled, small, onChange) {
+  const label = document.createElement('label');
+  label.className = `ew-switch${small ? ' small' : ''}`;
+  const input = document.createElement('input');
+  input.type = 'checkbox';
+  input.checked = Boolean(checked);
+  input.disabled = Boolean(disabled);
+  const slider = document.createElement('span');
+  slider.className = 'ew-slider';
+  input.addEventListener('change', () => onChange(input));
+  label.append(input, slider);
+  return label;
+}
+
+function createPulseButton(dev, outlet, pulseWidth) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'ew-pulse-btn';
+  btn.textContent = 'Indít';
+  btn.disabled = !dev.online;
+  btn.addEventListener('click', async () => {
+    if (btn.disabled) return;
+    btn.disabled = true;
+    btn.classList.add('pulsing');
+    btn.textContent = 'Indítva...';
+    const holdMs = Math.max(Number(pulseWidth) || 800, 600);
+    try {
+      const res = await window.api.setEwelinkPower(dev.id, true, outlet);
+      await new Promise((r) => setTimeout(r, holdMs));
+      if (res?.state) {
+        applyEwelinkState(res.state);
+      }
+    } finally {
+      if (btn.isConnected) {
+        btn.classList.remove('pulsing');
+        btn.textContent = 'Indít';
+        btn.disabled = !dev.online;
+      }
+    }
+  });
+  return btn;
+}
+
+function renderEwelinkSettings() {
+  if (!ewelinkLoggedOut || !ewelinkLoggedIn) return;
+  const loggedIn = Boolean(ewelinkState.loggedIn);
+  ewelinkLoggedOut.classList.toggle('hidden', loggedIn);
+  ewelinkLoggedIn.classList.toggle('hidden', !loggedIn);
+  if (!loggedIn) return;
+
+  ewelinkEmailLabel.textContent = ewelinkState.email || 'eWeLink';
+  ewelinkDeviceList.innerHTML = '';
+  const allDevices = ewelinkState.devices || [];
+  const pinnedSet = new Set(ewelinkPinnedIds);
+  const visibleDevices = ewelinkEditMode
+    ? allDevices
+    : allDevices.filter((d) => pinnedSet.has(d.id));
+
+  if (ewelinkEditBtn) {
+    const needsPin = !ewelinkEditMode && visibleDevices.length === 0;
+    ewelinkEditBtn.classList.toggle('is-editing', ewelinkEditMode);
+    ewelinkEditBtn.classList.toggle('needs-pin', needsPin);
+    ewelinkEditBtn.title = ewelinkEditMode
+      ? 'Szerkesztés befejezése'
+      : 'Eszközök kitűzése / szerkesztése';
+    const pencil = ewelinkEditBtn.querySelector('.ew-icon-pencil');
+    const check = ewelinkEditBtn.querySelector('.ew-icon-check');
+    if (pencil) pencil.classList.toggle('hidden', ewelinkEditMode);
+    if (check) check.classList.toggle('hidden', !ewelinkEditMode);
+  }
+
+  if (allDevices.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'ewelink-email-label';
+    empty.textContent = 'Nincs elérhető eszköz.';
+    ewelinkDeviceList.appendChild(empty);
+    return;
+  }
+
+  if (!ewelinkEditMode && visibleDevices.length === 0) {
+    const emptyBox = document.createElement('div');
+    emptyBox.className = 'ew-empty-state';
+    emptyBox.innerHTML = `
+      <svg class="ew-empty-icon" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M12 17v5"></path>
+        <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"></path>
+      </svg>
+      <div class="ew-empty-title">Még nincs kitűzött eszköz</div>
+      <div class="ew-empty-text">A fenti ceruza ikonnal válaszd ki, melyik kapcsolók jelenjenek meg itt – így csak azokat látod, amikre tényleg szükséged van.</div>
+    `;
+    ewelinkDeviceList.appendChild(emptyBox);
+    return;
+  }
+
+  const shouldStagger = ewelinkJustToggledEdit && ewelinkEditMode;
+  ewelinkJustToggledEdit = false;
+  const poppedId = lastPoppedEwelinkId;
+  lastPoppedEwelinkId = null;
+
+  for (let idx = 0; idx < visibleDevices.length; idx++) {
+    const dev = visibleDevices[idx];
+    const isPinned = pinnedSet.has(dev.id);
+    const card = document.createElement('div');
+    card.className = `ew-device-card${
+      ewelinkEditMode ? (isPinned ? ' is-pinned-edit' : ' is-unpinned') : ''
+    }${shouldStagger ? ' ew-stagger' : ''}`;
+    if (shouldStagger) {
+      card.style.setProperty('--i', String(idx));
+    }
+
+    const mainRow = document.createElement('div');
+    mainRow.className = 'ew-device-main';
+
+    const left = document.createElement('div');
+    left.className = 'ew-device-left';
+    const isAnyOn = dev.isMultiChannel
+      ? Array.isArray(dev.channels) && dev.channels.some((ch) => ch.isOn)
+      : Boolean(dev.isOn);
+    const dot = document.createElement('span');
+    dot.className = `status-dot${dev.online && isAnyOn ? ' online' : ''}`;
+
+    const textWrap = document.createElement('div');
+    textWrap.className = 'ew-device-text';
+    const name = document.createElement('span');
+    name.className = 'ewelink-device-name';
+    name.textContent = dev.name;
+    name.title = dev.name;
+
+    const assignedPrinter = printers.find((p) => p.ewelinkDeviceId === dev.id);
+    textWrap.appendChild(name);
+    if (assignedPrinter || !dev.online) {
+      const sub = document.createElement('div');
+      sub.className = 'ew-device-sub';
+      if (assignedPrinter) {
+        const badge = document.createElement('span');
+        badge.className = 'ew-printer-badge';
+        badge.textContent = assignedPrinter.name;
+        badge.title = assignedPrinter.name;
+        sub.appendChild(badge);
+      }
+      if (!dev.online) {
+        const off = document.createElement('span');
+        off.textContent = 'Offline';
+        sub.appendChild(off);
+      }
+      textWrap.appendChild(sub);
+    }
+
+    left.append(dot, textWrap);
+    mainRow.appendChild(left);
+
+    if (ewelinkEditMode) {
+      const pinBtn = document.createElement('button');
+      pinBtn.type = 'button';
+      pinBtn.className = `ew-pin-btn${isPinned ? ' pinned' : ''}${poppedId === dev.id ? ' popping' : ''}`;
+      pinBtn.title = isPinned ? 'Kitűzés levétele' : 'Kitűzés';
+      pinBtn.innerHTML = `
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="${isPinned ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 17v5"></path>
+          <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"></path>
+        </svg>
+      `;
+      pinBtn.addEventListener('click', () => {
+        lastPoppedEwelinkId = dev.id;
+        if (pinnedSet.has(dev.id)) {
+          ewelinkPinnedIds = ewelinkPinnedIds.filter((id) => id !== dev.id);
+        } else {
+          ewelinkPinnedIds = [...ewelinkPinnedIds, dev.id];
+        }
+        localStorage.setItem('ewelinkPinnedIds', JSON.stringify(ewelinkPinnedIds));
+        renderEwelinkSettings();
+      });
+      mainRow.appendChild(pinBtn);
+    } else if (!dev.isMultiChannel) {
+      if (dev.isPulse) {
+        mainRow.appendChild(createPulseButton(dev, 0, dev.pulseWidth));
+      } else {
+        const switchEl = createSwitchEl(dev.isOn, !dev.online, false, async (input) => {
+          const nextOn = input.checked;
+          if (!nextOn && isPlugAssignedPrinterPrinting(dev.id)) {
+            if (!window.confirm('A nyomtató épp nyomtat! Biztosan áramtalanítod?')) {
+              input.checked = true;
+              return;
+            }
+          }
+          input.disabled = true;
+          try {
+            const res = await window.api.setEwelinkPower(dev.id, nextOn, 0);
+            if (res?.state) applyEwelinkState(res.state);
+          } finally {
+            renderEwelinkSettings();
+          }
+        });
+        mainRow.appendChild(switchEl);
+      }
+    }
+
+    card.appendChild(mainRow);
+
+    if (!ewelinkEditMode && dev.isMultiChannel && Array.isArray(dev.channels) && dev.channels.length > 0) {
+      const chList = document.createElement('div');
+      chList.className = 'ew-channels-row';
+      for (const ch of dev.channels) {
+        const chItem = document.createElement('div');
+        chItem.className = 'ew-channel-item';
+        const chLabel = document.createElement('span');
+        chLabel.className = 'ew-channel-name';
+        chLabel.textContent = ch.name || `CH${ch.outlet + 1}`;
+        chLabel.title = chLabel.textContent;
+        chItem.appendChild(chLabel);
+
+        if (ch.isPulse) {
+          chItem.appendChild(createPulseButton(dev, ch.outlet, ch.pulseWidth));
+        } else {
+          const chSwitch = createSwitchEl(ch.isOn, !dev.online, true, async (input) => {
+            const nextOn = input.checked;
+            if (!nextOn && ch.outlet === 0 && isPlugAssignedPrinterPrinting(dev.id)) {
+              if (!window.confirm('A nyomtató épp nyomtat! Biztosan áramtalanítod?')) {
+                input.checked = true;
+                return;
+              }
+            }
+            input.disabled = true;
+            try {
+              const res = await window.api.setEwelinkPower(dev.id, nextOn, ch.outlet);
+              if (res?.state) applyEwelinkState(res.state);
+            } finally {
+              renderEwelinkSettings();
+            }
+          });
+          chItem.appendChild(chSwitch);
+        }
+        chList.appendChild(chItem);
+      }
+      card.appendChild(chList);
+    }
+
+    ewelinkDeviceList.appendChild(card);
+  }
+}
+
+function applyEwelinkState(nextState) {
+  ewelinkState = {
+    loggedIn: Boolean(nextState?.loggedIn),
+    email: nextState?.email || '',
+    region: nextState?.region || 'eu',
+    devices: Array.isArray(nextState?.devices) ? nextState.devices : [],
+  };
+  renderEwelinkSettings();
+  for (const printer of getVisiblePrinters()) {
+    updateCardStatus(printer.id);
+  }
+}
+
+if (ewelinkSidebar && ewelinkSidebarToggle && !isOverlay) {
+  if (localStorage.getItem('ewelinkSidebarOpen') === 'true') {
+    ewelinkSidebar.classList.add('open');
+  }
+  ewelinkSidebarToggle.addEventListener('click', () => {
+    const nextOpen = ewelinkSidebar.classList.toggle('open');
+    localStorage.setItem('ewelinkSidebarOpen', nextOpen ? 'true' : 'false');
+  });
+}
+
+if (ewelinkLoginBtn) {
+  ewelinkLoginBtn.addEventListener('click', async () => {
+    if (ewelinkLoginBtn.disabled) return;
+    ewelinkError.classList.add('hidden');
+    ewelinkError.textContent = '';
+    ewelinkLoginBtn.disabled = true;
+    ewelinkLoginBtn.textContent = 'Bejelentkezés...';
+    try {
+      const res = await window.api.loginEwelink({
+        region: ewelinkRegion.value,
+        email: ewelinkEmail.value,
+        password: ewelinkPassword.value,
+      });
+      if (!res?.ok) {
+        ewelinkError.textContent = res?.error || 'Sikertelen bejelentkezés';
+        ewelinkError.classList.remove('hidden');
+      } else {
+        ewelinkPassword.value = '';
+        if (res.state) applyEwelinkState(res.state);
+      }
+    } finally {
+      ewelinkLoginBtn.disabled = false;
+      ewelinkLoginBtn.textContent = 'Bejelentkezés';
+    }
+  });
+}
+
+if (ewelinkEditBtn) {
+  ewelinkEditBtn.addEventListener('click', () => {
+    if (isClosingEdit) return;
+    if (!ewelinkEditMode) {
+      ewelinkEditMode = true;
+      ewelinkJustToggledEdit = true;
+      renderEwelinkSettings();
+      return;
+    }
+
+    const unpinnedCards = Array.from(ewelinkDeviceList.querySelectorAll('.ew-device-card.is-unpinned'));
+    if (unpinnedCards.length === 0) {
+      ewelinkEditMode = false;
+      renderEwelinkSettings();
+      return;
+    }
+
+    isClosingEdit = true;
+    unpinnedCards.forEach((c, idx) => {
+      c.style.setProperty('--exit-i', String(idx));
+      c.classList.add('ew-card-exit');
+    });
+    const waitMs = Math.min(220 + unpinnedCards.length * 20, 360);
+    setTimeout(() => {
+      ewelinkEditMode = false;
+      isClosingEdit = false;
+      renderEwelinkSettings();
+    }, waitMs);
+  });
+}
+
+if (ewelinkRefreshBtn) {
+  ewelinkRefreshBtn.addEventListener('click', async () => {
+    if (ewelinkRefreshBtn.disabled) return;
+    ewelinkRefreshBtn.disabled = true;
+    ewelinkRefreshBtn.classList.add('spinning');
+    try {
+      const res = await window.api.refreshEwelink();
+      if (res?.state) applyEwelinkState(res.state);
+    } finally {
+      ewelinkRefreshBtn.disabled = false;
+      ewelinkRefreshBtn.classList.remove('spinning');
+    }
+  });
+}
+
+if (ewelinkLogoutBtn) {
+  ewelinkLogoutBtn.addEventListener('click', async () => {
+    ewelinkEditMode = false;
+    const state = await window.api.logoutEwelink();
+    applyEwelinkState(state);
+  });
+}
+
+window.api.onEwelinkState((state) => {
+  applyEwelinkState(state);
+});
+
 (async function init() {
-  const settings = await window.api.getSettings();
+  const [settings, loadedPrinters] = await Promise.all([
+    window.api.getSettings(),
+    window.api.listPrinters(),
+  ]);
   if (isOverlay) {
     const [scale, zone] = await Promise.all([
       window.api.getOverlayScale(),
@@ -1227,6 +1764,10 @@ window.api.onErrorUiState((state) => {
     ro.observe(printerGrid);
     ro.observe(overlayControls);
   }
-  printers = await window.api.listPrinters();
+  printers = loadedPrinters;
   applySettingsToUI(settings);
+  window.api
+    .getEwelinkState()
+    .then((initialEwelink) => applyEwelinkState(initialEwelink))
+    .catch(() => {});
 })();

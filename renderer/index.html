@@ -3,15 +3,19 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>3DScreen</title>
+  <title>PrintDeck</title>
+  <link rel="icon" type="image/png" href="../assets/icon.png">
   <link rel="stylesheet" href="style.css">
   <script src="../node_modules/mpegts.js/dist/mpegts.js"></script>
 </head>
 <body>
   <header id="topbar" class="topbar">
     <div class="brand">
-      <span class="brand-logo"><img src="../assets/icon.svg" alt="3DScreen"></span>
-      <span>3DScreen</span>
+      <span class="brand-logo"><img src="../assets/icon.png" alt="PrintDeck"></span>
+      <span class="brand-text">
+        <span class="brand-name">PrintDeck</span>
+        <span class="brand-credit">by Pexo</span>
+      </span>
     </div>
     <div class="topbar-actions">
       <button id="add-btn" class="btn btn-secondary" type="button">
@@ -106,6 +110,13 @@
           </label>
         </div>
 
+        <label class="field">
+          <span>eWeLink okosdugalj</span>
+          <select id="field-ewelink-device">
+            <option value="">Nincs</option>
+          </select>
+        </label>
+
         <div class="modal-actions">
           <button type="button" id="cancel-btn" class="btn btn-secondary" data-i18n="cancel">Cancel</button>
           <button type="submit" class="btn btn-primary" data-i18n="save">Save</button>
@@ -184,6 +195,81 @@
       </div>
     </div>
   </div>
+
+  <aside id="ewelink-sidebar" class="ewelink-sidebar" aria-label="eWeLink">
+    <button type="button" id="ewelink-sidebar-toggle" class="ewelink-sidebar-toggle" title="eWeLink okosdugaljak">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+      </svg>
+      <svg class="ew-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+        <polyline points="15 18 9 12 15 6"></polyline>
+      </svg>
+    </button>
+
+    <div class="ew-sidebar-inner">
+      <div id="ewelink-logged-out" class="ew-login-wrap">
+        <div class="ew-login-card">
+          <div class="ew-login-icon">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+            </svg>
+          </div>
+          <h3 class="ew-login-title">eWeLink</h3>
+          <p class="ew-login-subtitle">Okosdugaljak vezérlése CoolKit fiókkal</p>
+          <div class="ew-login-fields">
+            <input type="email" id="ewelink-email" placeholder="E-mail">
+            <input type="password" id="ewelink-password" placeholder="Jelszó">
+            <div class="ew-region-row">
+              <span>Régió</span>
+              <select id="ewelink-region" class="ewelink-region-select">
+                <option value="eu">eu</option>
+                <option value="us">us</option>
+                <option value="as">as</option>
+                <option value="cn">cn</option>
+              </select>
+            </div>
+            <button type="button" id="ewelink-login-btn" class="btn btn-primary ew-login-submit">Bejelentkezés</button>
+            <div id="ewelink-error" class="ewelink-error hidden"></div>
+          </div>
+        </div>
+      </div>
+
+      <div id="ewelink-logged-in" class="ew-account-wrap hidden">
+        <div class="ew-sidebar-header">
+          <div class="ew-header-meta">
+            <span class="ew-header-title">eWeLink</span>
+            <span id="ewelink-email-label" class="ewelink-email-label"></span>
+          </div>
+          <div class="ew-header-actions">
+            <button type="button" id="ewelink-edit-btn" class="ew-icon-btn" title="Eszközök kitűzése / szerkesztése">
+              <svg class="ew-icon-pencil" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 20h9"></path>
+                <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path>
+              </svg>
+              <svg class="ew-icon-check hidden" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="20 6 9 17 4 12"></polyline>
+              </svg>
+            </button>
+            <button type="button" id="ewelink-refresh-btn" class="ew-icon-btn" title="Frissítés">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="23 4 23 10 17 10"></polyline>
+                <polyline points="1 20 1 14 7 14"></polyline>
+                <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path>
+              </svg>
+            </button>
+            <button type="button" id="ewelink-logout-btn" class="ew-icon-btn danger" title="Kijelentkezés">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+                <polyline points="16 17 21 12 16 7"></polyline>
+                <line x1="21" y1="12" x2="9" y2="12"></line>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div id="ewelink-device-list" class="ewelink-device-list"></div>
+      </div>
+    </div>
+  </aside>
 
   <script src="i18n.js"></script>
   <script src="app.js"></script>

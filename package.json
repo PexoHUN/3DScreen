@@ -1,6 +1,7 @@
 {
-  "name": "printscreen",
-  "version": "1.0.0",
+  "name": "printdeck",
+  "productName": "PrintDeck",
+  "version": "2.0.0",
   "description": "Local-first Electron 3D printer camera and telemetry monitor",
   "main": "main.js",
   "scripts": {
@@ -11,8 +12,8 @@
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "build": {
-    "appId": "hu.pexodev.printscreen",
-    "productName": "3DScreen",
+    "appId": "hu.pexodev.printdeck",
+    "productName": "PrintDeck",
     "directories": {
       "output": "dist"
     },
@@ -35,7 +36,12 @@
         "nsis",
         "portable"
       ],
-      "icon": "assets/icon.png"
+      "icon": "assets/icon.ico"
+    },
+    "nsis": {
+      "installerIcon": "assets/icon.ico",
+      "uninstallerIcon": "assets/icon.ico",
+      "installerHeaderIcon": "assets/icon.ico"
     },
     "mac": {
       "category": "public.app-category.utilities",
@@ -47,7 +53,7 @@
       "hardenedRuntime": false,
       "gatekeeperAssess": false,
       "extendInfo": {
-        "NSLocalNetworkUsageDescription": "A 3DScreen a helyi hálózaton lévő 3D nyomtatókhoz és kamerastremeikhez csatlakozik.",
+        "NSLocalNetworkUsageDescription": "A PrintDeck a helyi hálózaton lévő 3D nyomtatókhoz és kamerastremeikhez csatlakozik.",
         "NSAppTransportSecurity": {
           "NSAllowsArbitraryLoads": true,
           "NSAllowsLocalNetworking": true

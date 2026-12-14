@@ -50,6 +50,9 @@ class BambuDriver {
     this.mqttTimer = null;
     this.lastPrintError = 0;
     this.lastHms = [];
+    this.rawError = null;
+    this.visibleError = null;
+    this.errorTimer = null;
     this.status = {
       id: printer.id,
       online: false,
@@ -80,6 +83,7 @@ class BambuDriver {
     clearTimeout(this.mqttTimer);
     this.camTimer = null;
     this.mqttTimer = null;
+    this.clearErrorState();
 
     if (this.camSocket) {
       this.camSocket.removeAllListeners();
@@ -94,6 +98,52 @@ class BambuDriver {
       this.mqttClient.end(true);
       this.mqttClient = null;
     }
+  }
+
+  clearErrorState() {
+    clearTimeout(this.errorTimer);
+    this.errorTimer = null;
+    this.rawError = null;
+    this.visibleError = null;
+    this.status.error = null;
+  }
+
+  updateErrorState(nextRawError) {
+    if (nextRawError) {
+      if (nextRawError !== this.rawError) {
+        console.log('[Bambu Error pending]', nextRawError);
+      }
+      this.rawError = nextRawError;
+      if (this.visibleError !== null) {
+        if (this.visibleError !== nextRawError) {
+          this.visibleError = nextRawError;
+          this.status.error = nextRawError;
+          return true;
+        }
+        return false;
+      }
+      if (!this.errorTimer) {
+        this.errorTimer = setTimeout(() => {
+          this.errorTimer = null;
+          if (!this.stopped && this.rawError) {
+            this.visibleError = this.rawError;
+            this.status.error = this.visibleError;
+            this.emitStatus();
+          }
+        }, 5000);
+      }
+      return false;
+    }
+
+    clearTimeout(this.errorTimer);
+    this.errorTimer = null;
+    this.rawError = null;
+    if (this.visibleError !== null) {
+      this.visibleError = null;
+      this.status.error = null;
+      return true;
+    }
+    return false;
   }
 
   emitStatus() {
@@ -282,10 +332,15 @@ class BambuDriver {
             }
           }
         }
-        const nextError = formatBambuError(this.lastPrintError, this.lastHms, this.status.state);
-        if (this.status.error !== nextError) {
-          this.status.error = nextError;
-          changed = true;
+        if (
+          print.print_error !== undefined ||
+          Array.isArray(print.hms) ||
+          print.gcode_state !== undefined
+        ) {
+          const nextError = formatBambuError(this.lastPrintError, this.lastHms, this.status.state);
+          if (this.updateErrorState(nextError)) {
+            changed = true;
+          }
         }
         if (changed) {
           this.status.online = true;
@@ -299,6 +354,7 @@ class BambuDriver {
       if (err) {
         console.warn(`[Bambu MQTT ${this.printer.name}] Error: ${err.code || ''} ${err.message}`);
       }
+      this.clearErrorState();
       if (this.status.online || this.status.connectionState !== 'offline') {
         this.status.online = false;
         this.status.connectionState = 'offline';

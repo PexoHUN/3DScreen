@@ -70,6 +70,9 @@ class AnycubicDriver {
     this.activeSocket = null;
     this.online = false;
     this.error = null;
+    this.rawError = null;
+    this.visibleError = null;
+    this.errorTimer = null;
     this.lightOn = false;
     this.lightDeviceName = null;
   }
@@ -85,6 +88,11 @@ class AnycubicDriver {
     this.stopped = true;
     clearInterval(this.timer);
     this.timer = null;
+    clearTimeout(this.errorTimer);
+    this.errorTimer = null;
+    this.rawError = null;
+    this.visibleError = null;
+    this.error = null;
     if (this.activeSocket) {
       this.activeSocket.destroy();
       this.activeSocket = null;

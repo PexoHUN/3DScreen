@@ -29,10 +29,17 @@ contextBridge.exposeInMainWorld('api', {
   showFastBigPreview: (zoomPct) => ipcRenderer.invoke('preview:fast-big-update', zoomPct),
   hideFastBigPreview: () => ipcRenderer.invoke('preview:fast-big-hide'),
   syncErrorUiState: (state) => ipcRenderer.invoke('error:sync-ui-state', state),
+  getEwelinkState: () => ipcRenderer.invoke('ewelink:getState'),
+  loginEwelink: (creds) => ipcRenderer.invoke('ewelink:login', creds),
+  logoutEwelink: () => ipcRenderer.invoke('ewelink:logout'),
+  refreshEwelink: () => ipcRenderer.invoke('ewelink:refresh'),
+  setEwelinkPower: (deviceId, on, outlet = 0) =>
+    ipcRenderer.invoke('ewelink:setPower', { deviceId, on, outlet }),
   onBambuFrame: (cb) => subscribe('bambu:frame', cb),
   onPrinterStatus: (cb) => subscribe('printer:status', cb),
   onPrintersUpdated: (cb) => subscribe('printers:updated', cb),
   onSettingsUpdated: (cb) => subscribe('settings:updated', cb),
   onOverlayZoneChanged: (cb) => subscribe('overlay:zone-changed', cb),
   onErrorUiState: (cb) => subscribe('error:ui-state', cb),
+  onEwelinkState: (cb) => subscribe('ewelink:state', cb),
 });

@@ -132,6 +132,9 @@ class RinkhalsDriver {
     this.timer = null;
     this.polling = false;
     this.metadataCache = new Map();
+    this.rawError = null;
+    this.visibleError = null;
+    this.errorTimer = null;
     this.status = {
       id: printer.id,
       online: false,
@@ -158,6 +161,48 @@ class RinkhalsDriver {
     this.stopped = true;
     clearInterval(this.timer);
     this.timer = null;
+    this.clearErrorState();
+  }
+
+  clearErrorState() {
+    clearTimeout(this.errorTimer);
+    this.errorTimer = null;
+    this.rawError = null;
+    this.visibleError = null;
+    this.status.error = null;
+  }
+
+  updateErrorState(nextRawError) {
+    if (nextRawError) {
+      if (nextRawError !== this.rawError) {
+        console.log('[Anycubic Error pending]', nextRawError);
+      }
+      this.rawError = nextRawError;
+      if (this.visibleError !== null) {
+        this.visibleError = nextRawError;
+        this.status.error = nextRawError;
+        return;
+      }
+      if (!this.errorTimer) {
+        this.errorTimer = setTimeout(() => {
+          this.errorTimer = null;
+          if (!this.stopped && this.rawError) {
+            this.visibleError = this.rawError;
+            this.status.error = this.visibleError;
+            this.emitStatus();
+          }
+        }, 5000);
+      }
+      return;
+    }
+
+    clearTimeout(this.errorTimer);
+    this.errorTimer = null;
+    this.rawError = null;
+    if (this.visibleError !== null) {
+      this.visibleError = null;
+      this.status.error = null;
+    }
   }
 
   emitStatus() {
@@ -238,7 +283,7 @@ class RinkhalsDriver {
         this.status.layer = typeof info?.current_layer === 'number' ? info.current_layer : null;
         this.status.totalLayers = typeof info?.total_layer === 'number' ? info.total_layer : null;
         this.status.remainingMin = remainingSec !== null ? Math.round(remainingSec / 60) : null;
-        this.status.error = errorMsg;
+        this.updateErrorState(errorMsg);
         if (!this.lightDeviceName) {
           const lightInfo = await fetchMoonrakerLightStatus(ip, port).catch(() => null);
           if (lightInfo) {

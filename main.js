@@ -5,6 +5,14 @@ const crypto = require('crypto');
 const { BambuDriver } = require('./drivers/bambu');
 const { AnycubicDriver } = require('./drivers/anycubic');
 const { RinkhalsDriver } = require('./drivers/rinkhals');
+const { EwelinkClient } = require('./drivers/ewelink');
+
+app.commandLine.appendSwitch('disable-gpu-shader-disk-cache');
+
+const gotTheLock = app.requestSingleInstanceLock();
+if (!gotTheLock) {
+  app.quit();
+}
 
 let mainWindow = null;
 let overlayWindow = null;
@@ -25,7 +33,9 @@ const drivers = new Map();
 const statusCache = new Map();
 const frameCache = new Map();
 let errorUiState = { testErrors: {}, dismissedErrors: {} };
-const ICON_PATH = path.join(__dirname, 'assets', 'icon.png');
+let ewelinkClient = null;
+let ewelinkRefreshTimer = null;
+const ICON_PATH = path.join(__dirname, 'assets', process.platform === 'win32' ? 'icon.ico' : 'icon.png');
 
 function getDataPath(filename) {
   return path.join(app.getPath('userData'), filename);
@@ -87,6 +97,28 @@ function stopDriver(id) {
   }
 }
 
+function getEwelinkStatePayload() {
+  return {
+    loggedIn: Boolean(ewelinkClient && ewelinkClient.at),
+    email: ewelinkClient?.email || '',
+    region: ewelinkClient?.region || 'eu',
+    devices: Array.isArray(ewelinkClient?.devices) ? ewelinkClient.devices : [],
+  };
+}
+
+async function refreshEwelinkDevices() {
+  if (!ewelinkClient || !ewelinkClient.at) return getEwelinkStatePayload();
+  try {
+    await ewelinkClient.getDevices();
+    const payload = getEwelinkStatePayload();
+    broadcast('ewelink:state', payload);
+    return payload;
+  } catch (err) {
+    console.warn('[eWeLink] refresh failed:', err?.message || err);
+    return getEwelinkStatePayload();
+  }
+}
+
 function syncCachedStatusesTo(win) {
   if (!win || win.isDestroyed()) return;
   for (const status of statusCache.values()) {
@@ -96,6 +128,7 @@ function syncCachedStatusesTo(win) {
     win.webContents.send('bambu:frame', { id, frame });
   }
   win.webContents.send('error:ui-state', errorUiState);
+  win.webContents.send('ewelink:state', getEwelinkStatePayload());
 }
 
 const OVERLAY_BASE_SCALE = 0.8;
@@ -130,7 +163,8 @@ function createMainWindow() {
     height: 760,
     minWidth: 640,
     minHeight: 480,
-    backgroundColor: '#0f172a',
+    show: true,
+    backgroundColor: '#090d14',
     icon: ICON_PATH,
     frame: true,
     transparent: false,
@@ -174,6 +208,8 @@ function createOverlayWindow() {
   overlayWindow = new BrowserWindow({
     width: initBounds.width,
     height: initBounds.height,
+    minWidth: 100,
+    minHeight: 60,
     x: initBounds.x,
     y: initBounds.y,
     icon: ICON_PATH,
@@ -200,6 +236,7 @@ function createOverlayWindow() {
   } else {
     overlayWindow.setAlwaysOnTop(true, 'screen-saver');
   }
+  overlayWindow.setMinimumSize(100, 60);
   overlayWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'), {
     query: { mode: 'overlay' },
   });
@@ -207,6 +244,7 @@ function createOverlayWindow() {
   overlayWindow.moveTop();
 
   let moveClampTimer = null;
+  let isClampingOverlay = false;
   const persistPosition = () => {
     if (overlayWindow && !overlayWindow.isDestroyed() && !isOverlayFastBig) {
       const [x, y] = overlayWindow.getPosition();
@@ -214,22 +252,81 @@ function createOverlayWindow() {
     }
   };
 
+  const enforceOverlayBounds = (useCursor = false) => {
+    if (!overlayWindow || overlayWindow.isDestroyed() || isOverlayFastBig || isClampingOverlay) return;
+    const cur = overlayWindow.getBounds();
+    const clamped = clampOverlayBounds(cur, useCursor);
+    if (clamped.x !== cur.x || clamped.y !== cur.y) {
+      isClampingOverlay = true;
+      try {
+        safeSetBounds(overlayWindow, {
+          x: clamped.x,
+          y: clamped.y,
+          width: cur.width,
+          height: cur.height,
+        });
+      } finally {
+        isClampingOverlay = false;
+      }
+    }
+  };
+
   const clampAfterMove = () => {
     if (!overlayWindow || overlayWindow.isDestroyed() || isOverlayFastBig) return;
-    const cur = overlayWindow.getBounds();
-    const clamped = clampBoundsToWorkArea(cur, getActiveWorkArea(cur));
-    safeSetBounds(overlayWindow, clamped);
+    enforceOverlayBounds(false);
     persistPosition();
     emitOverlayZone();
   };
 
+  const snapAfterMove = () => {
+    if (!overlayWindow || overlayWindow.isDestroyed() || isOverlayFastBig || isClampingOverlay) return;
+    const cur = overlayWindow.getBounds();
+    const snapped = snapOverlayToDominantDisplay(cur);
+    if (snapped.x !== cur.x || snapped.y !== cur.y) {
+      isClampingOverlay = true;
+      try {
+        safeSetBounds(overlayWindow, {
+          x: snapped.x,
+          y: snapped.y,
+          width: cur.width,
+          height: cur.height,
+        });
+      } finally {
+        isClampingOverlay = false;
+      }
+    }
+    persistPosition();
+    emitOverlayZone();
+  };
+
+  overlayWindow.on('will-move', (event, newBounds) => {
+    if (!overlayWindow || overlayWindow.isDestroyed() || isOverlayFastBig || isClampingOverlay) return;
+    const cur = overlayWindow.getBounds();
+    const candidate = {
+      x: Math.round(newBounds.x),
+      y: Math.round(newBounds.y),
+      width: cur.width,
+      height: cur.height,
+    };
+    const clamped = clampOverlayBounds(candidate, true);
+    if (clamped.x !== candidate.x || clamped.y !== candidate.y) {
+      event.preventDefault();
+      isClampingOverlay = true;
+      try {
+        safeSetBounds(overlayWindow, clamped);
+      } finally {
+        isClampingOverlay = false;
+      }
+    }
+  });
   overlayWindow.on('move', () => {
+    enforceOverlayBounds(true);
     clearTimeout(moveClampTimer);
     moveClampTimer = setTimeout(clampAfterMove, 120);
   });
   overlayWindow.on('moved', () => {
     clearTimeout(moveClampTimer);
-    clampAfterMove();
+    snapAfterMove();
   });
   overlayWindow.webContents.on('did-finish-load', () => {
     syncCachedStatusesTo(overlayWindow);
@@ -273,6 +370,129 @@ function getActiveWorkArea(bounds) {
   const cx = Math.round(bounds.x + bounds.width / 2);
   const cy = Math.round(bounds.y + bounds.height / 2);
   return screen.getDisplayNearestPoint({ x: cx, y: cy }).workArea;
+}
+
+function snapOverlayToDominantDisplay(bounds) {
+  const displays = screen.getAllDisplays();
+  let bestDisplay = null;
+  let maxArea = 0;
+
+  for (const d of displays) {
+    const wa = d.workArea;
+    const overlapW = Math.max(
+      0,
+      Math.min(bounds.x + bounds.width, wa.x + wa.width) - Math.max(bounds.x, wa.x)
+    );
+    const overlapH = Math.max(
+      0,
+      Math.min(bounds.y + bounds.height, wa.y + wa.height) - Math.max(bounds.y, wa.y)
+    );
+    const area = overlapW * overlapH;
+    if (area > maxArea) {
+      maxArea = area;
+      bestDisplay = d;
+    }
+  }
+
+  if (!bestDisplay) {
+    bestDisplay = screen.getDisplayMatching(bounds);
+  }
+
+  const wa = bestDisplay.workArea;
+  const x =
+    bounds.width >= wa.width
+      ? wa.x
+      : Math.min(Math.max(bounds.x, wa.x), wa.x + wa.width - bounds.width);
+  const y =
+    bounds.height >= wa.height
+      ? wa.y
+      : Math.min(Math.max(bounds.y, wa.y), wa.y + wa.height - bounds.height);
+
+  return {
+    x: Math.round(x),
+    y: Math.round(y),
+    width: Math.round(bounds.width),
+    height: Math.round(bounds.height),
+  };
+}
+
+function clampOverlayBounds(bounds, useCursor = false) {
+  const displays = screen.getAllDisplays();
+  const activeDisplay = useCursor
+    ? screen.getDisplayNearestPoint(screen.getCursorScreenPoint())
+    : screen.getDisplayMatching(bounds);
+  const wa = activeDisplay.workArea;
+  let x = Math.round(bounds.x);
+  let y = Math.round(bounds.y);
+  const width = Math.round(bounds.width);
+  const height = Math.round(bounds.height);
+
+  const overlapsY = (d) => d.workArea.y < y + height && d.workArea.y + d.workArea.height > y;
+  const overlapsX = (d) => d.workArea.x < x + width && d.workArea.x + d.workArea.width > x;
+
+  if (x < wa.x) {
+    const leftDisplays = displays.filter(
+      (d) =>
+        d.id !== activeDisplay.id &&
+        d.workArea.x + d.workArea.width <= wa.x + 2 &&
+        d.workArea.x < wa.x &&
+        overlapsY(d)
+    );
+    if (leftDisplays.length === 0) {
+      x = wa.x;
+    } else {
+      const minX = Math.min(...leftDisplays.map((d) => d.workArea.x));
+      if (x < minX) x = minX;
+    }
+  }
+
+  if (x + width > wa.x + wa.width) {
+    const rightDisplays = displays.filter(
+      (d) =>
+        d.id !== activeDisplay.id &&
+        d.workArea.x >= wa.x + wa.width - 2 &&
+        overlapsY(d)
+    );
+    if (rightDisplays.length === 0) {
+      x = Math.max(wa.x, wa.x + wa.width - width);
+    } else {
+      const maxRight = Math.max(...rightDisplays.map((d) => d.workArea.x + d.workArea.width));
+      if (x + width > maxRight) x = Math.max(wa.x, maxRight - width);
+    }
+  }
+
+  if (y < wa.y) {
+    const topDisplays = displays.filter(
+      (d) =>
+        d.id !== activeDisplay.id &&
+        d.workArea.y + d.workArea.height <= wa.y + 2 &&
+        d.workArea.y < wa.y &&
+        overlapsX(d)
+    );
+    if (topDisplays.length === 0) {
+      y = wa.y;
+    } else {
+      const minY = Math.min(...topDisplays.map((d) => d.workArea.y));
+      if (y < minY) y = minY;
+    }
+  }
+
+  if (y + height > wa.y + wa.height) {
+    const bottomDisplays = displays.filter(
+      (d) =>
+        d.id !== activeDisplay.id &&
+        d.workArea.y >= wa.y + wa.height - 2 &&
+        overlapsX(d)
+    );
+    if (bottomDisplays.length === 0) {
+      y = Math.max(wa.y, wa.y + wa.height - height);
+    } else {
+      const maxBottom = Math.max(...bottomDisplays.map((d) => d.workArea.y + d.workArea.height));
+      if (y + height > maxBottom) y = Math.max(wa.y, maxBottom - height);
+    }
+  }
+
+  return { x: Math.round(x), y: Math.round(y), width, height };
 }
 
 function clampBoundsToWorkArea(bounds, workArea) {
@@ -349,11 +569,15 @@ function safeSetBounds(win, next) {
     width: Math.round(next.width),
     height: Math.round(next.height),
   };
-  if (b.width < 100 || b.height < 80) return;
+  if (b.width < 100 || b.height < 60) return;
   const cur = win.getBounds();
   if (cur.x === b.x && cur.y === b.y && cur.width === b.width && cur.height === b.height) {
     return;
   }
+  if (!win.isResizable()) {
+    win.setResizable(true);
+  }
+  win.setMaximumSize(0, 0);
   win.setBounds(b);
 }
 
@@ -373,6 +597,7 @@ function setupIpc() {
       accessCode: String(input.accessCode || '').trim(),
       serial: String(input.serial || '').trim(),
       streamUrl: String(input.streamUrl || '').trim(),
+      ewelinkDeviceId: String(input.ewelinkDeviceId || '').trim(),
       pinned: Boolean(input.pinned),
     };
 
@@ -489,9 +714,6 @@ function setupIpc() {
     const saved = loadJson('overlay-bounds.json', {});
     saveJson('overlay-bounds.json', { ...saved, scale: overlayScale });
     if (overlayWindow && !overlayWindow.isDestroyed()) {
-      const { width, height } = getOverlayDimensions();
-      const zoned = computeZonedBounds(overlayWindow.getBounds(), width, height);
-      safeSetBounds(overlayWindow, zoned);
       emitOverlayZone();
     }
     return overlayScale;
@@ -500,12 +722,15 @@ function setupIpc() {
   ipcMain.handle('overlay:resize', (_event, { width, height, lockedZone, growOnly }) => {
     if (overlayWindow && !overlayWindow.isDestroyed() && !isOverlayFastBig && width > 0 && height > 0) {
       const oldBounds = overlayWindow.getBounds();
-      const targetWidth = growOnly
-        ? Math.max(oldBounds.width, Math.round(width))
-        : Math.ceil(width);
-      const targetHeight = growOnly
-        ? Math.max(oldBounds.height, Math.round(height))
-        : Math.ceil(height);
+      const workAreaSize = screen.getDisplayMatching(oldBounds).workAreaSize;
+      const targetWidth = Math.min(
+        growOnly ? Math.max(oldBounds.width, Math.round(width)) : Math.ceil(width),
+        workAreaSize.width
+      );
+      const targetHeight = Math.min(
+        growOnly ? Math.max(oldBounds.height, Math.round(height)) : Math.ceil(height),
+        workAreaSize.height
+      );
       if (growOnly && targetWidth === oldBounds.width && targetHeight === oldBounds.height) {
         return;
       }
@@ -515,7 +740,16 @@ function setupIpc() {
         targetHeight,
         lockedZone || null
       );
-      safeSetBounds(overlayWindow, zoned);
+      const nextBounds = clampOverlayBounds(
+        {
+          x: zoned.x,
+          y: zoned.y,
+          width: Math.min(zoned.width, workAreaSize.width),
+          height: Math.min(zoned.height, workAreaSize.height),
+        },
+        false
+      );
+      safeSetBounds(overlayWindow, nextBounds);
       emitOverlayZone();
     }
   });
@@ -569,7 +803,7 @@ function setupIpc() {
     const targetWin = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
     const { canceled, filePath } = await dialog.showSaveDialog(targetWin, {
       title: 'Profil exportálása',
-      defaultPath: 'printscreen-profile.json',
+      defaultPath: 'printdeck-profile.json',
       filters: [{ name: 'JSON profil', extensions: ['json'] }],
     });
     if (canceled || !filePath) return { canceled: true };
@@ -623,6 +857,7 @@ function setupIpc() {
           accessCode: String(item.accessCode || '').trim(),
           serial: String(item.serial || '').trim(),
           streamUrl,
+          ewelinkDeviceId: String(item.ewelinkDeviceId || '').trim(),
           pinned: Boolean(item.pinned),
         };
         printers.push(record);
@@ -742,9 +977,105 @@ function setupIpc() {
     };
     broadcast('error:ui-state', errorUiState);
   });
+
+  ipcMain.handle('ewelink:getState', () => getEwelinkStatePayload());
+
+  ipcMain.handle('ewelink:login', async (_event, creds) => {
+    if (!ewelinkClient) {
+      ewelinkClient = new EwelinkClient(null, (auth) => {
+        if (auth) saveJson('ewelink.json', auth);
+      });
+    }
+    try {
+      await ewelinkClient.login(creds || {});
+      saveJson('ewelink.json', ewelinkClient.exportAuth());
+      await ewelinkClient.getDevices().catch(() => []);
+      const payload = getEwelinkStatePayload();
+      broadcast('ewelink:state', payload);
+      return { ok: true, state: payload };
+    } catch (err) {
+      return { ok: false, error: err?.message || 'Sikertelen bejelentkezés' };
+    }
+  });
+
+  ipcMain.handle('ewelink:logout', () => {
+    if (ewelinkClient) {
+      ewelinkClient.clearAuth();
+    }
+    try {
+      fs.unlinkSync(getDataPath('ewelink.json'));
+    } catch {
+    }
+    const payload = getEwelinkStatePayload();
+    broadcast('ewelink:state', payload);
+    return payload;
+  });
+
+  ipcMain.handle('ewelink:refresh', async () => {
+    if (!ewelinkClient || !ewelinkClient.at) {
+      return { ok: false, error: 'Nincs bejelentkezve', state: getEwelinkStatePayload() };
+    }
+    try {
+      await ewelinkClient.getDevices();
+      const payload = getEwelinkStatePayload();
+      broadcast('ewelink:state', payload);
+      return { ok: true, state: payload };
+    } catch (err) {
+      return { ok: false, error: err?.message || 'Frissítési hiba', state: getEwelinkStatePayload() };
+    }
+  });
+
+  ipcMain.handle('ewelink:setPower', async (_event, { deviceId, on, outlet = 0 }) => {
+    if (!ewelinkClient || !ewelinkClient.at) {
+      return { ok: false, error: 'Nincs bejelentkezve' };
+    }
+    const res = await ewelinkClient.setPower(deviceId, Boolean(on), Number(outlet) || 0);
+    const payload = getEwelinkStatePayload();
+    broadcast('ewelink:state', payload);
+    return { ...res, state: payload };
+  });
+}
+
+if (gotTheLock) {
+  app.on('second-instance', () => {
+    const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : overlayWindow;
+    if (win && !win.isDestroyed()) {
+      if (win.isMinimized()) win.restore();
+      win.show();
+      win.focus();
+    }
+  });
+}
+
+function migrateLegacyUserData() {
+  const newDir = app.getPath('userData');
+  const appDataDir = app.getPath('appData');
+  const configFiles = ['printers.json', 'settings.json', 'overlay-bounds.json', 'ewelink.json'];
+  if (fs.existsSync(path.join(newDir, 'printers.json'))) return;
+
+  for (const legacyName of ['printscreen', '3DScreen']) {
+    const legacyDir = path.join(appDataDir, legacyName);
+    if (legacyDir === newDir || !fs.existsSync(legacyDir)) continue;
+    let copiedAny = false;
+    for (const file of configFiles) {
+      const src = path.join(legacyDir, file);
+      const dst = path.join(newDir, file);
+      if (fs.existsSync(src) && !fs.existsSync(dst)) {
+        try {
+          fs.mkdirSync(newDir, { recursive: true });
+          fs.copyFileSync(src, dst);
+          copiedAny = true;
+        } catch {
+        }
+      }
+    }
+    if (copiedAny) break;
+  }
 }
 
 app.whenReady().then(() => {
+  if (!gotTheLock) return;
+  migrateLegacyUserData();
   setupCorsHeaders();
   setupIpc();
 
@@ -756,15 +1087,33 @@ app.whenReady().then(() => {
 
   const loaded = loadJson('printers.json', []);
   printers = Array.isArray(loaded) ? loaded : [];
-  for (const printer of printers) {
-    startDriver(printer);
-  }
+
+  const savedEwelink = loadJson('ewelink.json', null);
+  ewelinkClient = new EwelinkClient(savedEwelink, (auth) => {
+    if (auth) saveJson('ewelink.json', auth);
+  });
 
   createMainWindow();
+
+  setImmediate(() => {
+    for (const printer of printers) {
+      startDriver(printer);
+    }
+    if (ewelinkClient.at) {
+      refreshEwelinkDevices();
+    }
+    ewelinkRefreshTimer = setInterval(() => {
+      if (ewelinkClient && ewelinkClient.at) {
+        refreshEwelinkDevices();
+      }
+    }, 25000);
+  });
 });
 
 app.on('before-quit', () => {
   isQuitting = true;
+  clearInterval(ewelinkRefreshTimer);
+  ewelinkRefreshTimer = null;
   if (previewWindow && !previewWindow.isDestroyed()) {
     previewWindow.close();
     previewWindow = null;
@@ -781,6 +1130,12 @@ app.on('activate', () => {
 });
 
 app.on('window-all-closed', () => {
+  clearInterval(ewelinkRefreshTimer);
+  ewelinkRefreshTimer = null;
+  if (previewWindow && !previewWindow.isDestroyed()) {
+    previewWindow.close();
+    previewWindow = null;
+  }
   for (const id of drivers.keys()) {
     stopDriver(id);
   }
