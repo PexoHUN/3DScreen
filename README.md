@@ -6,11 +6,11 @@
 
 **Lightweight LAN-only 3D printer monitor & always-on-top HUD overlay for Bambu Lab & Anycubic, with eWeLink smart plug control — by Pexo**
 
-[![Latest Release](https://img.shields.io/github/v/release/PexoHUN/3DScreen?color=19c7eb&style=for-the-badge&label=Release)](https://github.com/PexoHUN/3DScreen/releases/latest)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-19c7eb?style=for-the-badge)](https://github.com/PexoHUN/3DScreen/releases/latest)
+[![Latest Release](https://img.shields.io/github/v/release/PexoHUN/PrintDeck?color=19c7eb&style=for-the-badge&label=Release)](https://github.com/PexoHUN/PrintDeck/releases/latest)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-19c7eb?style=for-the-badge)](https://github.com/PexoHUN/PrintDeck/releases/latest)
 [![Electron](https://img.shields.io/badge/Electron-45-19c7eb?style=for-the-badge&logo=electron&logoColor=white)](https://www.electronjs.org/)
 [![License](https://img.shields.io/badge/License-ISC-19c7eb?style=for-the-badge)](package.json)
-[![Downloads](https://img.shields.io/github/downloads/PexoHUN/3DScreen/total?color=19c7eb&style=for-the-badge)](https://github.com/PexoHUN/3DScreen/releases)
+[![Downloads](https://img.shields.io/github/downloads/PexoHUN/PrintDeck/total?color=19c7eb&style=for-the-badge)](https://github.com/PexoHUN/PrintDeck/releases)
 
 [Download](#-download) • [Features](#-features) • [Screenshots](#-screenshots) • [Development](#-development)
 
@@ -39,15 +39,15 @@
 
 Get the latest Windows installer (`.exe`) or portable build from the Releases page:
 
-👉 **[Download PrintDeck (Latest Release)](https://github.com/PexoHUN/3DScreen/releases/latest)**
+👉 **[Download PrintDeck (Latest Release)](https://github.com/PexoHUN/PrintDeck/releases/latest)**
 
 ---
 
 ## 🛠️ Development
 
 ```bash
-git clone https://github.com/PexoHUN/3DScreen.git
-cd 3DScreen
+git clone https://github.com/PexoHUN/PrintDeck.git
+cd PrintDeck
 npm install
 npm start
 ```
