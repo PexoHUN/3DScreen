@@ -15,6 +15,8 @@ const addBtn = document.getElementById('add-btn');
 const profilesBtn = document.getElementById('profiles-btn');
 const settingsBtn = document.getElementById('settings-btn');
 const overlayBtn = document.getElementById('overlay-btn');
+const autoRefreshBadge = document.getElementById('auto-refresh-badge');
+const autoRefreshSecondsEl = document.getElementById('auto-refresh-seconds');
 
 const profilesModalBackdrop = document.getElementById('profiles-modal-backdrop');
 const profilesCloseBtn = document.getElementById('profiles-close-btn');
@@ -30,6 +32,7 @@ const settingFastBigVal = document.getElementById('setting-fast-big-val');
 const settingOpacity = document.getElementById('setting-opacity');
 const settingOpacityVal = document.getElementById('setting-opacity-val');
 const settingRefresh = document.getElementById('setting-refresh');
+const refreshIntervalInput = document.getElementById('refresh-interval-input');
 
 const deleteModalBackdrop = document.getElementById('delete-modal-backdrop');
 const deleteCloseBtn = document.getElementById('delete-close-btn');
@@ -80,10 +83,25 @@ let lockedDragZone = null;
 let pendingZone = null;
 let draggedPrinterId = null;
 let pendingDeletePrinterId = null;
-let appSettings = { language: 'en', fastBigZoom: 160, controlsOpacity: 80, refreshIntervalMs: 2000 };
+let appSettings = {
+  language: 'en',
+  fastBigZoom: 160,
+  controlsOpacity: 80,
+  refreshIntervalMs: 2000,
+  autoRefreshSeconds: 30,
+};
 const statuses = new Map();
 const frames = new Map();
 const flvPlayers = new Map();
+const cameraStreamFailed = new Set();
+const refreshingPrinters = new Set();
+const cameraStreamReloaders = new Map();
+let autoRefreshSeconds = (() => {
+  const saved = Number(localStorage.getItem('printdeck_refresh_interval'));
+  return Number.isFinite(saved) && saved >= 5 && saved <= 300 ? Math.round(saved) : 30;
+})();
+let refreshCountdown = autoRefreshSeconds;
+let autoRefreshTimer = null;
 let ewelinkState = { loggedIn: false, email: '', region: 'eu', devices: [] };
 let ewelinkEditMode = false;
 let isClosingEdit = false;
@@ -296,6 +314,18 @@ function updateControlsCompactState(pct) {
 
 function applySettingsToUI(settings) {
   appSettings = { ...appSettings, ...settings };
+  if (Number.isFinite(Number(appSettings.autoRefreshSeconds))) {
+    const clamped = Math.max(5, Math.min(300, Math.round(Number(appSettings.autoRefreshSeconds))));
+    if (clamped !== autoRefreshSeconds) {
+      autoRefreshSeconds = clamped;
+      refreshCountdown = autoRefreshSeconds;
+      updateCountdownDisplay();
+    }
+    try {
+      localStorage.setItem('printdeck_refresh_interval', String(autoRefreshSeconds));
+    } catch {
+    }
+  }
   window.I18N.setLang(appSettings.language);
   window.I18N.applyTranslations(document);
   document.documentElement.style.setProperty(
@@ -342,16 +372,133 @@ function destroyAllFlvPlayers() {
   flvPlayers.clear();
 }
 
-function attachFlvPlayer(printer, videoEl, placeholderEl) {
+function withCacheBust(url) {
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}_t=${Date.now()}`;
+}
+
+function updateCountdownDisplay() {
+  if (autoRefreshSecondsEl) {
+    autoRefreshSecondsEl.textContent = `${refreshCountdown}s`;
+  }
+}
+
+function updateCardRefreshButton(id) {
+  const card = printerGrid.querySelector(`[data-printer-id="${id}"]`);
+  if (!card) return;
+  const overlay = card.querySelector('.camera-refresh-overlay');
+  if (!overlay) return;
+  const placeholder = card.querySelector('.feed-placeholder');
+  const status = statuses.get(id);
+  const isOffline = !Boolean(status?.online);
+  const camFailed = cameraStreamFailed.has(id);
+  const isLoading = refreshingPrinters.has(id);
+  const shouldShow = isOffline || camFailed || isLoading;
+  overlay.classList.toggle('hidden', !shouldShow);
+  overlay.classList.toggle(
+    'has-placeholder-text',
+    Boolean(placeholder && !placeholder.classList.contains('hidden'))
+  );
+}
+
+async function refreshSinglePrinter(printer) {
+  if (!printer || refreshingPrinters.has(printer.id)) return;
+  refreshingPrinters.add(printer.id);
+  const card = printerGrid.querySelector(`[data-printer-id="${printer.id}"]`);
+  const btn = card ? card.querySelector('.camera-refresh-btn') : null;
+  const label = btn ? btn.querySelector('.camera-refresh-label') : null;
+
+  if (btn) {
+    btn.classList.add('is-loading');
+    btn.disabled = true;
+  }
+  if (label) {
+    label.textContent = 'Ellenőrzés...';
+  }
+  updateCardRefreshButton(printer.id);
+
+  try {
+    const reloadCam = cameraStreamReloaders.get(printer.id);
+    if (typeof reloadCam === 'function') {
+      reloadCam();
+    }
+    await Promise.race([
+      window.api.refreshPrinter(printer.id).catch(() => ({ ok: false })),
+      new Promise((resolve) => setTimeout(resolve, 4500)),
+    ]);
+  } finally {
+    refreshingPrinters.delete(printer.id);
+    const currentCard = printerGrid.querySelector(`[data-printer-id="${printer.id}"]`);
+    const currentBtn = currentCard ? currentCard.querySelector('.camera-refresh-btn') : null;
+    const currentLabel = currentBtn ? currentBtn.querySelector('.camera-refresh-label') : null;
+    if (currentBtn) {
+      currentBtn.classList.remove('is-loading');
+      currentBtn.disabled = false;
+    }
+    if (currentLabel) {
+      currentLabel.textContent = 'Refresh';
+    }
+    updateCardRefreshButton(printer.id);
+  }
+}
+
+async function triggerAutoRefreshOfflinePrinters() {
+  if (autoRefreshBadge) autoRefreshBadge.classList.add('is-refreshing');
+  try {
+    const targets = printers.filter((p) => {
+      const isOffline = !Boolean(statuses.get(p.id)?.online);
+      const camFailed = cameraStreamFailed.has(p.id);
+      return isOffline || camFailed;
+    });
+    await Promise.allSettled(targets.map((p) => refreshSinglePrinter(p)));
+  } finally {
+    if (autoRefreshBadge) {
+      setTimeout(() => autoRefreshBadge.classList.remove('is-refreshing'), 400);
+    }
+  }
+}
+
+function startAutoRefreshTimer() {
+  if (autoRefreshTimer) clearInterval(autoRefreshTimer);
+  refreshCountdown = autoRefreshSeconds;
+  updateCountdownDisplay();
+  autoRefreshTimer = setInterval(() => {
+    refreshCountdown -= 1;
+    if (refreshCountdown <= 0) {
+      refreshCountdown = autoRefreshSeconds;
+      updateCountdownDisplay();
+      triggerAutoRefreshOfflinePrinters();
+    } else {
+      updateCountdownDisplay();
+    }
+  }, 1000);
+}
+
+function attachFlvPlayer(printer, videoEl, placeholderEl, bustCache = false) {
   if (!window.mpegts || !window.mpegts.isSupported()) {
     placeholderEl.textContent = 'FLV nem támogatott';
+    cameraStreamFailed.add(printer.id);
+    updateCardRefreshButton(printer.id);
     return;
   }
 
-  const url =
+  const prevPlayer = flvPlayers.get(printer.id);
+  if (prevPlayer) {
+    try {
+      prevPlayer.pause();
+      prevPlayer.unload();
+      prevPlayer.detachMediaElement();
+      prevPlayer.destroy();
+    } catch {
+    }
+    flvPlayers.delete(printer.id);
+  }
+
+  const baseUrl =
     printer.streamUrl && printer.streamUrl.trim()
       ? printer.streamUrl.trim()
       : `http://${printer.ip}:18088/flv`;
+  const url = bustCache ? withCacheBust(baseUrl) : baseUrl;
 
   const player = window.mpegts.createPlayer(
     { type: 'flv', isLive: true, url },
@@ -365,10 +512,8 @@ function attachFlvPlayer(printer, videoEl, placeholderEl) {
   player.on(window.mpegts.Events.ERROR, () => {
     placeholderEl.classList.remove('hidden');
     placeholderEl.textContent = window.I18N.t('streamOffline');
-  });
-
-  videoEl.addEventListener('playing', () => {
-    placeholderEl.classList.add('hidden');
+    cameraStreamFailed.add(printer.id);
+    updateCardRefreshButton(printer.id);
   });
 
   flvPlayers.set(printer.id, player);
@@ -502,6 +647,7 @@ function updateCardStatus(id) {
       errorBanner.classList.add('hidden');
     }
   }
+  updateCardRefreshButton(id);
 }
 
 function updateOverlayButtonState() {
@@ -513,6 +659,7 @@ function updateOverlayButtonState() {
 
 function renderPrinters() {
   destroyAllFlvPlayers();
+  cameraStreamReloaders.clear();
   printerGrid.innerHTML = '';
   updateOverlayButtonState();
 
@@ -725,6 +872,8 @@ function renderPrinters() {
       img.alt = printer.name;
       img.draggable = false;
       img.addEventListener('load', () => {
+        cameraStreamFailed.delete(printer.id);
+        updateCardRefreshButton(printer.id);
         maybeTriggerFastCheck(printer, img, true);
         if (isOverlay) requestAnimationFrame(() => syncOverlayWindowSize(true));
       });
@@ -747,18 +896,27 @@ function renderPrinters() {
       img.addEventListener('load', () => {
         img.classList.remove('hidden');
         placeholder.classList.add('hidden');
+        cameraStreamFailed.delete(printer.id);
+        updateCardRefreshButton(printer.id);
         maybeTriggerFastCheck(printer, img, true);
         if (isOverlay) requestAnimationFrame(() => syncOverlayWindowSize(true));
       });
       img.addEventListener('error', () => {
         if (!customUrl && !triedFallback) {
           triedFallback = true;
-          img.src = fallbackUrl;
+          img.src = withCacheBust(fallbackUrl);
           return;
         }
         img.classList.add('hidden');
         placeholder.classList.remove('hidden');
         placeholder.textContent = window.I18N.t('streamUnavailable');
+        cameraStreamFailed.add(printer.id);
+        updateCardRefreshButton(printer.id);
+      });
+      cameraStreamReloaders.set(printer.id, () => {
+        triedFallback = false;
+        placeholder.textContent = window.I18N.t('connectingCam');
+        img.src = withCacheBust(primaryUrl);
       });
       img.src = primaryUrl;
       videoWrap.append(img, placeholder);
@@ -772,10 +930,34 @@ function renderPrinters() {
         if (isOverlay) requestAnimationFrame(() => syncOverlayWindowSize(true));
       });
       video.addEventListener('loadeddata', () => maybeTriggerFastCheck(printer, video, true));
-      video.addEventListener('playing', () => maybeTriggerFastCheck(printer, video, true));
+      video.addEventListener('playing', () => {
+        placeholder.classList.add('hidden');
+        cameraStreamFailed.delete(printer.id);
+        updateCardRefreshButton(printer.id);
+        maybeTriggerFastCheck(printer, video, true);
+      });
+      cameraStreamReloaders.set(printer.id, () => {
+        placeholder.classList.remove('hidden');
+        placeholder.textContent = window.I18N.t('connectingCam');
+        attachFlvPlayer(printer, video, placeholder, true);
+      });
       videoWrap.append(video, placeholder);
-      attachFlvPlayer(printer, video, placeholder);
+      attachFlvPlayer(printer, video, placeholder, false);
     }
+
+    const refreshOverlay = document.createElement('div');
+    refreshOverlay.className = 'camera-refresh-overlay hidden';
+    const refreshBtn = document.createElement('button');
+    refreshBtn.type = 'button';
+    refreshBtn.className = 'camera-refresh-btn';
+    refreshBtn.innerHTML =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg><span class="camera-refresh-label">Refresh</span>';
+    refreshBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      refreshSinglePrinter(printer);
+    });
+    refreshOverlay.appendChild(refreshBtn);
+    videoWrap.appendChild(refreshOverlay);
 
     card.append(header, videoWrap);
 
@@ -942,6 +1124,9 @@ function openSettingsModal() {
   settingOpacity.value = String(appSettings.controlsOpacity || 80);
   settingOpacityVal.textContent = `${settingOpacity.value}%`;
   settingRefresh.value = String(appSettings.refreshIntervalMs || 2000);
+  if (refreshIntervalInput) {
+    refreshIntervalInput.value = String(autoRefreshSeconds);
+  }
   settingsModalBackdrop.classList.remove('hidden');
 }
 
@@ -1025,6 +1210,34 @@ settingRefresh.addEventListener('change', async () => {
   });
   applySettingsToUI(updated);
 });
+
+if (refreshIntervalInput) {
+  const commitAutoRefreshInterval = async () => {
+    const val = Math.max(5, Math.min(300, Math.round(Number(refreshIntervalInput.value) || 30)));
+    refreshIntervalInput.value = String(val);
+    autoRefreshSeconds = val;
+    refreshCountdown = val;
+    updateCountdownDisplay();
+    try {
+      localStorage.setItem('printdeck_refresh_interval', String(val));
+    } catch {
+    }
+    const updated = await window.api.updateSettings({
+      ...appSettings,
+      autoRefreshSeconds: val,
+    });
+    applySettingsToUI(updated);
+  };
+  refreshIntervalInput.addEventListener('change', commitAutoRefreshInterval);
+}
+
+if (autoRefreshBadge) {
+  autoRefreshBadge.addEventListener('click', () => {
+    refreshCountdown = autoRefreshSeconds;
+    updateCountdownDisplay();
+    triggerAutoRefreshOfflinePrinters();
+  });
+}
 
 exportProfileBtn.addEventListener('click', async () => {
   if (printers.length === 0) return;
@@ -1272,6 +1485,8 @@ window.api.onBambuFrame(({ id, frame }) => {
   if (placeholder) {
     placeholder.classList.add('hidden');
   }
+  cameraStreamFailed.delete(id);
+  updateCardRefreshButton(id);
 });
 
 window.api.onPrinterStatus((status) => {
@@ -1766,6 +1981,9 @@ window.api.onEwelinkState((state) => {
   }
   printers = loadedPrinters;
   applySettingsToUI(settings);
+  if (!isOverlay) {
+    startAutoRefreshTimer();
+  }
   window.api
     .getEwelinkState()
     .then((initialEwelink) => applyEwelinkState(initialEwelink))

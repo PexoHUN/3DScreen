@@ -27,6 +27,7 @@ const DEFAULT_SETTINGS = {
   fastBigZoom: 160,
   controlsOpacity: 80,
   refreshIntervalMs: 2000,
+  autoRefreshSeconds: 30,
 };
 let appSettings = { ...DEFAULT_SETTINGS };
 const drivers = new Map();
@@ -799,6 +800,26 @@ function setupIpc() {
     }
   });
 
+  ipcMain.handle('refresh-printer', async (_event, printerId) => {
+    const printer = printers.find((p) => p.id === printerId);
+    if (!printer) return { ok: false };
+    const driver = drivers.get(printerId);
+    if (!driver) {
+      startDriver(printer);
+      return { ok: true, online: false };
+    }
+    if (driver.isConnecting) {
+      return { ok: true, connecting: true, online: Boolean(statusCache.get(printerId)?.online) };
+    }
+    if (typeof driver.checkNow === 'function') {
+      try {
+        await driver.checkNow();
+      } catch {
+      }
+    }
+    return { ok: true, online: Boolean(statusCache.get(printerId)?.online) };
+  });
+
   ipcMain.handle('profiles:export', async (_event, list) => {
     const targetWin = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
     const { canceled, filePath } = await dialog.showSaveDialog(targetWin, {
@@ -883,6 +904,10 @@ function setupIpc() {
 
   ipcMain.handle('settings:update', (_event, partial) => {
     const prevRefresh = appSettings.refreshIntervalMs;
+    const nextAutoRefresh = Number(partial?.autoRefreshSeconds);
+    const autoRefreshSeconds = Number.isFinite(nextAutoRefresh)
+      ? Math.max(5, Math.min(300, Math.round(nextAutoRefresh)))
+      : appSettings.autoRefreshSeconds || 30;
     const next = {
       language: partial?.language === 'hu' ? 'hu' : 'en',
       fastBigZoom: Math.max(110, Math.min(220, Number(partial?.fastBigZoom) || appSettings.fastBigZoom)),
@@ -890,6 +915,7 @@ function setupIpc() {
       refreshIntervalMs: [1000, 2000, 5000].includes(Number(partial?.refreshIntervalMs))
         ? Number(partial.refreshIntervalMs)
         : appSettings.refreshIntervalMs,
+      autoRefreshSeconds,
     };
     appSettings = next;
     saveJson('settings.json', appSettings);

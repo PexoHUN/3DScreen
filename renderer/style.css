@@ -702,6 +702,7 @@ body.overlay-mode .ewelink-sidebar-toggle {
   color: #8b949e;
   font-weight: 500;
   user-select: none;
+  white-space: nowrap;
   line-height: 1;
   margin: 0;
   padding: 0;
@@ -731,7 +732,63 @@ body.overlay-mode .ewelink-sidebar-toggle {
 
 .topbar-actions {
   display: flex;
+  align-items: center;
   gap: 10px;
+}
+
+.refresh-countdown-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid #334155;
+  color: #cbd5e1;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.16s ease, color 0.16s ease, background 0.16s ease;
+}
+
+.refresh-countdown-badge:hover {
+  border-color: var(--accent);
+  color: #f8fafc;
+  background: rgba(25, 199, 235, 0.12);
+}
+
+.refresh-countdown-icon {
+  width: 13px;
+  height: 13px;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.refresh-countdown-badge.is-refreshing .refresh-countdown-icon {
+  animation: refreshSpin 0.8s linear infinite;
+}
+
+.refresh-countdown-sec {
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+  min-width: 24px;
+  text-align: right;
+}
+
+@media (max-width: 820px) {
+  .refresh-countdown-label {
+    display: none;
+  }
+}
+
+@keyframes refreshSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .btn {
@@ -1211,11 +1268,76 @@ body.overlay-mode .video-wrap {
   position: absolute;
   inset: 0;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
+  gap: 10px;
+  padding: 12px;
+  text-align: center;
   color: #64748b;
   font-size: 12px;
   pointer-events: none;
+}
+
+.camera-refresh-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.camera-refresh-overlay.has-placeholder-text {
+  padding-top: 44px;
+}
+
+.camera-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 14px;
+  border-radius: 8px;
+  background: rgba(25, 199, 235, 0.22);
+  border: 1px solid rgba(25, 199, 235, 0.65);
+  color: #f0f9ff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  pointer-events: auto;
+  -webkit-app-region: no-drag;
+  backdrop-filter: blur(8px);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease, transform 0.12s ease;
+}
+
+.camera-refresh-btn:hover:not(:disabled) {
+  background: rgba(25, 199, 235, 0.36);
+  border-color: #19c7eb;
+  color: #ffffff;
+}
+
+.camera-refresh-btn:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.camera-refresh-btn:disabled {
+  opacity: 0.75;
+  cursor: wait;
+}
+
+.camera-refresh-btn svg {
+  width: 14px;
+  height: 14px;
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.camera-refresh-btn.is-loading svg {
+  animation: refreshSpin 0.8s linear infinite;
 }
 
 .telemetry-box {

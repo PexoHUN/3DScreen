@@ -22,6 +22,7 @@ contextBridge.exposeInMainWorld('api', {
   fastBigEnd: (prevBounds) => ipcRenderer.invoke('overlay:fast-big-end', prevBounds),
   setPrinterLight: (printerId, on) => ipcRenderer.invoke('printer:setLight', { id: printerId, on }),
   checkPrinterNow: (printerId) => ipcRenderer.invoke('printer:checkNow', printerId),
+  refreshPrinter: (id) => ipcRenderer.invoke('refresh-printer', id),
   exportProfile: (printers) => ipcRenderer.invoke('profiles:export', printers),
   importProfile: () => ipcRenderer.invoke('profiles:import'),
   getSettings: () => ipcRenderer.invoke('settings:get'),

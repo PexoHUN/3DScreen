@@ -48,6 +48,8 @@ class BambuDriver {
     this.camTimer = null;
     this.mqttClient = null;
     this.mqttTimer = null;
+    this.mqttConnId = 0;
+    this.isConnecting = false;
     this.lastPrintError = 0;
     this.lastHms = [];
     this.rawError = null;
@@ -92,11 +94,21 @@ class BambuDriver {
       this.camSocket = null;
     }
 
+    this.cleanupMqttClient();
+  }
+
+  cleanupMqttClient() {
+    this.mqttConnId += 1;
+    this.isConnecting = false;
     if (this.mqttClient) {
-      this.mqttClient.removeAllListeners();
-      this.mqttClient.on('error', () => {});
-      this.mqttClient.end(true);
+      const old = this.mqttClient;
       this.mqttClient = null;
+      old.removeAllListeners();
+      old.on('error', () => {});
+      try {
+        old.end(true);
+      } catch {
+      }
     }
   }
 
@@ -224,6 +236,10 @@ class BambuDriver {
       return;
     }
 
+    this.cleanupMqttClient();
+    const myId = ++this.mqttConnId;
+    this.isConnecting = true;
+
     const client = mqtt.connect({
       host: ip,
       port: BAMBU_MQTT_PORT,
@@ -236,10 +252,10 @@ class BambuDriver {
       checkServerIdentity: () => undefined,
       minVersion: 'TLSv1.2',
       maxVersion: 'TLSv1.2',
-      connectTimeout: 15000,
-      reconnectPeriod: 5000,
+      connectTimeout: 8000,
+      reconnectPeriod: 10000,
       keepalive: 30,
-      clientId: `3dscreen_${String(this.printer.id).slice(0, 8)}_${Date.now().toString(36)}`,
+      clientId: `printdeck_${String(this.printer.id).slice(0, 8)}_${Date.now().toString(36)}`,
     });
     this.mqttClient = client;
 
@@ -248,36 +264,38 @@ class BambuDriver {
     let loggedFirstPrint = false;
 
     client.on('connect', () => {
-      if (this.stopped) return;
+      if (this.stopped || myId !== this.mqttConnId) return;
+      this.isConnecting = false;
       console.log(`[Bambu MQTT ${this.printer.name}] Connected -> ${reportTopic}`);
       this.status.online = true;
       this.status.connectionState = 'connected';
       this.emitStatus();
       if (serial) {
         client.subscribe(reportTopic, { qos: 0 }, (err) => {
+          if (this.stopped || myId !== this.mqttConnId) return;
           if (err) {
             console.warn(`[Bambu MQTT ${this.printer.name}] Error: ${err.code || ''} ${err.message}`);
             return;
           }
-          if (!this.stopped) {
-            client.publish(
-              requestTopic,
-              JSON.stringify({ pushing: { sequence_id: '0', command: 'pushall' } }),
-              { qos: 0 }
-            );
-          }
+          client.publish(
+            requestTopic,
+            JSON.stringify({ pushing: { sequence_id: '0', command: 'pushall' } }),
+            { qos: 0 }
+          );
         });
       }
     });
 
     client.on('packetreceive', (packet) => {
+      if (this.stopped || myId !== this.mqttConnId) return;
       if (packet && packet.cmd === 'connack' && packet.returnCode !== 0) {
         console.warn(`[Bambu MQTT ${this.printer.name}] CONNACK returnCode: ${packet.returnCode}`);
       }
     });
 
     client.on('message', (_topic, payload) => {
-      if (this.stopped) return;
+      if (this.stopped || myId !== this.mqttConnId) return;
+      this.isConnecting = false;
       try {
         const msg = JSON.parse(payload.toString('utf8'));
         const print = msg && (msg.print || msg);
@@ -290,6 +308,7 @@ class BambuDriver {
           );
         }
 
+        const wasOffline = !this.status.online;
         let changed = false;
         if (print.mc_percent !== undefined) {
           this.status.percent = Number(print.mc_percent);
@@ -342,8 +361,9 @@ class BambuDriver {
             changed = true;
           }
         }
-        if (changed) {
+        if (changed || wasOffline) {
           this.status.online = true;
+          this.status.connectionState = 'connected';
           this.emitStatus();
         }
       } catch {
@@ -351,6 +371,8 @@ class BambuDriver {
     });
 
     const markOffline = (err) => {
+      if (this.stopped || myId !== this.mqttConnId) return;
+      this.isConnecting = false;
       if (err) {
         console.warn(`[Bambu MQTT ${this.printer.name}] Error: ${err.code || ''} ${err.message}`);
       }
@@ -396,24 +418,30 @@ class BambuDriver {
   }
 
   checkNow() {
-    if (this.stopped || this.status.online) {
-      return { ok: true, alreadyOnline: true };
+    if (this.stopped) {
+      return { ok: false };
     }
     try {
       const serial = (this.printer.serial || '').trim().toUpperCase();
-      if (this.mqttClient) {
-        if (this.mqttClient.connected && serial) {
+      if (this.mqttClient?.connected) {
+        if (serial) {
           this.mqttClient.publish(
             `device/${serial}/request`,
             JSON.stringify({ pushing: { sequence_id: '0', command: 'pushall' } }),
             { qos: 0 }
           );
-        } else if (typeof this.mqttClient.reconnect === 'function') {
-          this.mqttClient.reconnect();
         }
-      } else {
-        this.connectMqtt();
+        if (!this.status.online) {
+          this.status.online = true;
+          this.status.connectionState = 'connected';
+          this.emitStatus();
+        }
+        return { ok: true, alreadyOnline: true };
       }
+      if (this.isConnecting) {
+        return { ok: true, connecting: true };
+      }
+      this.connectMqtt();
       if (!this.camSocket && !this.stopped) {
         clearTimeout(this.camTimer);
         this.camTimer = null;
